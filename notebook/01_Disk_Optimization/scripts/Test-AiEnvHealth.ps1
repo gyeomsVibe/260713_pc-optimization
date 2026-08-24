@@ -81,9 +81,26 @@ $Contract = @(
 
 # 설정 계약: 실효값이 반드시 이 값이어야 한다 (환경변수가 .npmrc를 이기는 함정 대응)
 $SettingContract = @(
-    @{ name = 'npm cache';     actual = { (npm config get cache 2>$null) };                                       expect = 'D:\AI-Models\npm-cache' }
-    @{ name = 'OLLAMA_MODELS'; actual = { [Environment]::GetEnvironmentVariable('OLLAMA_MODELS','User') };        expect = 'D:\AI-Models\Ollama' }
+    @{ name = 'npm cache'; actual = { (npm config get cache 2>$null) }; expect = 'D:\AI-Models\npm-cache' }
 )
+
+# 사용자 환경변수 계약: 대용량·증가형 AI 데이터의 영구 기본 위치.
+# 실행 파일과 MSIX 앱까지 D로 옮긴다는 뜻은 아니다.
+$EnvContract = [ordered]@{
+    AI_HOME                 = 'D:\AI-Models'
+    HF_HOME                 = 'D:\AI-Models\HuggingFace'
+    HUGGINGFACE_HUB_CACHE   = 'D:\AI-Models\HuggingFace\hub'
+    TRANSFORMERS_CACHE      = 'D:\AI-Models\HuggingFace\transformers'
+    TORCH_HOME              = 'D:\AI-Models\PyTorch'
+    PIP_CACHE_DIR           = 'D:\AI-Models\pip-cache'
+    NPM_CONFIG_CACHE        = 'D:\AI-Models\npm-cache'
+    OLLAMA_MODELS           = 'D:\AI-Models\Ollama'
+    UV_CACHE_DIR            = 'D:\AI-Models\uv\cache'
+    UV_PYTHON_INSTALL_DIR   = 'D:\AI-Models\uv\python'
+    UV_TOOL_DIR             = 'D:\AI-Models\uv\tools'
+    UV_INSTALL_DIR          = 'D:\AI-Models\bin'
+}
+$EnvForbidden = @('CODEX_HOME')
 
 Write-Host "AI 환경 건강검진  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -ForegroundColor White
 
@@ -152,6 +169,36 @@ foreach ($s in $SettingContract) {
     if ($a -eq $s.expect) { Ok "$($s.name) = $a" }
     else                  { Bad "$($s.name) 불일치  실효='$a'  계약='$($s.expect)'" }
 }
+
+# ── 4-B. 영구 사용자 환경변수 계약 ─────────────────────────────────
+Section '4-B. AI 기본경로 환경변수 (User 범위 / 대상존재 / 금지변수)'
+$envBad = 0
+foreach ($name in $EnvContract.Keys) {
+    $expect = $EnvContract[$name]
+    $actual = [Environment]::GetEnvironmentVariable($name, 'User')
+    if ($actual -ne $expect) {
+        $envBad++
+        Bad "$name 불일치  실제='$actual'  계약='$expect'"
+        continue
+    }
+    if (-not (Test-Path -LiteralPath $expect)) {
+        $envBad++
+        Bad "$name 대상 없음 -> $expect"
+        continue
+    }
+    Ok "$name = $actual"
+}
+if ($envBad -eq 0) { Ok "사용자 환경변수 $($EnvContract.Count)개가 모두 D를 가리키며 대상이 존재함" }
+
+$forbiddenBad = 0
+foreach ($name in $EnvForbidden) {
+    $actual = [Environment]::GetEnvironmentVariable($name, 'User')
+    if (-not [string]::IsNullOrWhiteSpace($actual)) {
+        $forbiddenBad++
+        Bad "금지 변수 $name 이 사용자 환경에 남아 있음: '$actual'"
+    }
+}
+if ($forbiddenBad -eq 0) { Ok "금지 변수 $($EnvForbidden -join ', ') 미설정 확인" }
 
 # ── 5. PATH 위생 ────────────────────────────────────────────────────
 Section '5. PATH 위생'

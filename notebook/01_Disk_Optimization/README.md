@@ -6,7 +6,7 @@
 
 | 문서 | 내용 |
 |---|---|
-| [AI 환경 D 드라이브 이관](ai-env-migration-to-d-drive.md) | **재설치 없이** AI 도구 데이터를 D로 옮겨 C 여유를 34.5% → 49.6%로 개선한 전체 기록. 비전문가용 설명·실패 사례·복구 절차 포함 |
+| [AI 환경 D 드라이브 이관](ai-env-migration-to-d-drive.md) | **재설치 없이** 증가형 AI 데이터를 D로 옮겨 C 여유를 개선한 기록. 2026-08-25 재감사 기준 핵심 정션 10/12 정상, 2개 복구 대기 |
 | [C 드라이브 정리 설계서](cleanup_blueprint.md) | 임시 파일·패키지 캐시 정리 대상 분류와 안전성 분석 |
 | [전체 드라이브 정리 설계서](all_drives_cleanup_blueprint.md) | C 외 드라이브를 포함한 정리 계획 |
 
@@ -14,7 +14,7 @@
 
 | 스크립트 | 용도 |
 |---|---|
-| [Test-AiEnvHealth.ps1](scripts/Test-AiEnvHealth.ps1) | **읽기 전용** 환경 건강검진. 정션 연결·권한·설정 실효값·PATH 위생·찌꺼기 폴더·용량 임계치를 한 번에 판정 |
+| [Test-AiEnvHealth.ps1](scripts/Test-AiEnvHealth.ps1) | **읽기 전용** 환경 건강검진. 정션·12개 사용자 환경변수·설정 실효값·PATH·찌꺼기·용량을 한 번에 판정 |
 
 ```powershell
 pwsh -File notebook/01_Disk_Optimization/scripts/Test-AiEnvHealth.ps1
