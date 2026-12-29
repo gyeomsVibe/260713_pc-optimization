@@ -18,6 +18,11 @@
 - **주요 내용**: 고성능 연산 환경 및 AI 개발 환경 최적화, 발열 및 오버클러킹/언더볼팅 조율 계획 수립.
 - **바로가기**: [desktop/README.md](desktop/README.md)
 
+### 3. [🧰 PC 진단·안전 튜닝 스위트](tools/pc-tune/) (`tools/pc-tune/`)
+- **구성**: 7영역 읽기 전용 진단([`Invoke-PcDiagnostic.ps1`](tools/pc-tune/Invoke-PcDiagnostic.ps1)) · 안전 게이트 적용/롤백([`Invoke-PcTuneAction.ps1`](tools/pc-tune/Invoke-PcTuneAction.ps1)) · 공통 보호 목록/타임아웃/마스킹 모듈([`PcTune.Common.psm1`](tools/pc-tune/PcTune.Common.psm1)) · 자동 검증([`Test-PcTuneSuite.ps1`](tools/pc-tune/Test-PcTuneSuite.ps1))
+- **AI 프롬프트 플레이북**: [prompts/pc-tune-prompt.md](prompts/pc-tune-prompt.md) (저장소 통합형 + 범용 한/영 독립형)
+- **최신 기준선 진단 리포트**: [diagnostic_report_2026-12-29.md](notebook/00_Project_Management/diagnostic_report_2026-12-29.md) (2026-12-29 읽기 전용 실측, 익명화)
+
 ---
 
 ## 🛠️ 공통 최적화 원칙

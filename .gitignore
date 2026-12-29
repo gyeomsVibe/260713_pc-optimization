@@ -59,3 +59,6 @@ custom-pet-manual/CODEX_PET_EXECUTION_AND_INCIDENT_REPORT_*.md
 # ── OS 아티팩트 ──
 Thumbs.db
 desktop.ini
+
+# ── 로컬 PC-Tune 백업 스냅샷 (머신 고유 레지스트리/.json/롤백 스크립트) ──
+.work/
