@@ -10,13 +10,13 @@
 
 | 분류 | 세부 항목 | 사양 |
 |---|---|---|
-| **기본 사양** | 모델 / 메인보드 | Intel H170 조립 PC (Desktop) |
+| **기본 사양** | 메인보드 / BIOS | ASRock Z170 Gaming K6 (`BIOS P7.50`, 2018-10-18) *(구 문서 `H170` 오기 정정)* |
 | | CPU | Intel(R) Core(TM) i7-6700K CPU @ 4.00GHz (4C / 8T) |
 | | RAM | DDR4 32GB (31.94GB) |
-| | GPU | NVIDIA GeForce GTX 1070 8GB |
-| | OS | Windows 10 Pro 64-bit (10.0.19045) |
-| **저장 장치** | SSD (C:) | SSD (NTFS DisableDeleteNotify = 0, TRIM 활성 상태) |
-| **네트워크** | NIC | Killer E2400 Gigabit Ethernet |
+| | GPU | NVIDIA GeForce GTX 1070 8GB (Driver `582.78`) |
+| | OS | Microsoft Windows 10 Education 64-bit (10.0.19045) *(구 문서 `Win10 Pro` 오기 정정)* |
+| **저장 장치** | SSD/HDD | Crucial CT275MX3 (`C:`), Crucial CT500MX2 (`D:`), TOSHIBA DT01ACA3 (`E:`), `TRIM=ENABLED` |
+| **네트워크** | NIC | Killer E2400 Gigabit Ethernet (`TcpAckFrequency=1`, `TCPNoDelay=1`) |
 
 ---
 
@@ -34,9 +34,17 @@
 - [x] Antigravity IDE 경량화 (불필요한 타 언어 LSP 및 중복 포맷터 등 22개 확장 프로그램 삭제 완료)
 - [x] Claude Code CLI 스킬 최적화 (불필요한 3개 플러그인 삭제 완료)
 
+### 4. `pc-tune v2` 진단 및 안전 적용 (2026-12-29)
+- [x] `tools/pc-tune/` 9영역 기준선 실측 완료 (`P0=0 · P1=2 · P2=2 · INFO=2 · OK=5`, [diagnostic_report_2026-12-29.md](00_Project_Management/diagnostic_report_2026-12-29.md))
+- [x] 승인 안전 항목 적용: `MOUSE_DISABLE_ACCELERATION`(`1/6/10` → `0/0/0`), `STARTUP_DISABLE_CHROME_AUTOLAUNCH`(HKCU Run 제거), `BROWSER_DISABLE_BACKGROUND_MODE`(Chrome/Edge `0`)
+- [x] 사후 재진단 검증 완료 (`4.89s`, `P0=0 · P1=2 · P2=0 · INFO=2 · OK=6`, `DPC=0%/Interrupt=0%`, [diagnostic_report_2026-12-29_after.md](00_Project_Management/diagnostic_report_2026-12-29_after.md))
+- [ ] 수동 확인 필요: `wuauserv=Stopped/Disabled` (보호 대상, 의도 여부 확인), `AhnLab Safe Transaction Application` (`HKLM_Run`)
+
 ---
 
 ## 📂 파일 구성
+- [00_Project_Management/diagnostic_report_2026-12-29.md](00_Project_Management/diagnostic_report_2026-12-29.md): `pc-tune v2` 기준선 리포트 (익명화)
+- [00_Project_Management/diagnostic_report_2026-12-29_after.md](00_Project_Management/diagnostic_report_2026-12-29_after.md): 안전 항목 적용 후 검증 리포트 (익명화)
 - [implementation_plan.md](implementation_plan.md): 최적화 설계 및 추진 계획서
 - [optimization_result.md](optimization_result.md): 전원, 네트워크 튜닝 검증 수치 및 벤치마크 결과 리포트
 - [Antigravity 데스크톱 환경 기록](https://github.com/gyeomsVibe/260718_agentic-ai-platform-optimization/blob/main/antigravity/environment-desktop.md): Antigravity IDE 슬리밍 내역 및 최적의 확장 프로그램 상태 기록

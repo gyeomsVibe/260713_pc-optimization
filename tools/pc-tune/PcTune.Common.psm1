@@ -1,422 +1,582 @@
 ﻿#Requires -Version 5.1
-<#
-.SYNOPSIS
-    Shared safety denylist, timeout wrapper, sanitizer, and backup readiness
-    helpers for the 260713_pc-optimization PC Tune Suite.
-
-.DESCRIPTION
-    Pure read-only helper module. Never modifies OS settings, registry keys,
-    services, scheduled tasks, or user files.
-#>
-
 Set-StrictMode -Version Latest
 
-function Get-PcTuneProtectedDenylist {
+function Resolve-SystemExe {
+    <#
+    .SYNOPSIS
+    Resolves Windows System32 executables deterministically even when %SystemRoot%
+    is unexpanded inside $env:PATH.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name
+    )
+
+    $fileName = if ($Name -match '\.(exe|com|bat|cmd)$') { $Name } else { "$Name.exe" }
+    $sysRoot = if (-not [string]::IsNullOrWhiteSpace($env:SystemRoot)) { $env:SystemRoot } else { 'C:\Windows' }
+    $sys32Path = Join-Path (Join-Path $sysRoot 'System32') $fileName
+    if (Test-Path -LiteralPath $sys32Path) {
+        return $sys32Path
+    }
+
+    $nvsmiFallback = Join-Path $env:ProgramFiles 'NVIDIA Corporation\NVSMI\nvidia-smi.exe'
+    if ($fileName -ieq 'nvidia-smi.exe' -and (Test-Path -LiteralPath $nvsmiFallback)) {
+        return $nvsmiFallback
+    }
+
+    $cmd = Get-Command -Name $fileName -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) {
+        return $cmd.Source
+    }
+    return $null
+}
+
+function Get-PcTuneBaseDenylist {
+    <#
+    .SYNOPSIS
+    Returns the immutable cross-PC protected denylist (zero notebook-only coupling).
+    #>
     [CmdletBinding()]
     param()
 
-    [PSCustomObject]@{
+    return [ordered]@{
         Services = @(
-            'WinDefend',
-            'Sense',
-            'WdNisSvc',
-            'SecurityHealthService',
-            'wuauserv',
-            'UsoSvc',
-            'WaaSMedicSvc',
-            'BITS',
-            'TrustedInstaller',
-            'EventLog',
-            'WpnService',
-            'WpnUserService'
+            'WinDefend', 'Sense', 'WdNisSvc', 'SecurityHealthService',
+            'wuauserv', 'UsoSvc', 'WaaSMedicSvc', 'BITS',
+            'TrustedInstaller', 'EventLog', 'WpnService', 'WpnUserService'
         )
         ProcessesAndDrivers = @(
-            'ThrottleStop',
-            'RtkAudUService',
-            'NVDisplay',
-            'igfx',
-            'SynTPEnh'
+            'RtkAudUService', 'NVDisplay', 'igfx'
         )
-        ScheduledTasks = @(
-            'Windows-Daily-SystemImage-Backup',
-            'Fix-WindowsNotifications'
-        )
+        ScheduledTasks = @()
         Categories = @(
-            'Defender',
-            'WindowsUpdate',
-            'PersonalFiles',
-            'BrowserCookies',
-            'BIOS',
-            'Overclock',
-            'Undervolt'
+            'Defender', 'WindowsUpdate', 'PersonalFiles',
+            'BrowserCookies', 'BIOS', 'Overclock', 'Undervolt'
         )
     }
 }
 
-function Test-PcTuneTargetProtected {
+function Merge-UniqueArray {
+    param(
+        [string[]]$Base,
+        [string[]]$Extra
+    )
+    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $out = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($item in @($Base) + @($Extra)) {
+        if (-not [string]::IsNullOrWhiteSpace($item) -and $set.Add($item.Trim())) {
+            $out.Add($item.Trim())
+        }
+    }
+    return $out.ToArray()
+}
+
+function Get-PcTuneHostFingerprint {
+    <#
+    .SYNOPSIS
+    Reads lightweight host identity for profile matching (never relies solely on
+    Win32_ComputerSystem.Model because custom desktops report "To Be Filled By O.E.M.").
+    #>
+    [CmdletBinding()]
+    param()
+
+    $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+    $bb = Get-CimInstance -ClassName Win32_BaseBoard -ErrorAction SilentlyContinue
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
+    $enc = Get-CimInstance -ClassName Win32_SystemEnclosure -ErrorAction SilentlyContinue
+
+    $chassisType = 'Unknown'
+    if ($enc -and $enc.ChassisTypes) {
+        $codes = @($enc.ChassisTypes)
+        if ($codes | Where-Object { $_ -in 8, 9, 10, 11, 14, 30, 31, 32 }) {
+            $chassisType = 'Notebook'
+        } elseif ($codes | Where-Object { $_ -in 3, 4, 5, 6, 7, 13, 15, 16 }) {
+            $chassisType = 'Desktop'
+        }
+    }
+
+    $osMajor = 0
+    if ($os -and $os.Version -match '^(\d+)\.') {
+        $osMajor = [int]$Matches[1]
+    }
+
+    return [pscustomobject]@{
+        Manufacturer = if ($cs) { [string]$cs.Manufacturer } else { '' }
+        Model        = if ($cs) { [string]$cs.Model } else { '' }
+        BoardMaker   = if ($bb) { [string]$bb.Manufacturer } else { '' }
+        BoardProduct = if ($bb) { [string]$bb.Product } else { '' }
+        OsCaption    = if ($os) { [string]$os.Caption } else { '' }
+        OsVersion    = if ($os) { [string]$os.Version } else { '' }
+        OsBuild      = if ($os) { [string]$os.BuildNumber } else { '' }
+        OsMajor      = $osMajor
+        FormFactor   = $chassisType
+    }
+}
+
+function Import-PcTuneProfile {
+    <#
+    .SYNOPSIS
+    Loads a declared host profile (.psd1). Auto-detects by hardware fingerprint and
+    strictly falls back to generic-win (never guesses another device's profile).
+    #>
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyString()]
-        [string]$Name = '',
-
-        [Parameter(Mandatory = $false)]
-        [AllowEmptyString()]
-        [string]$Category = ''
+        [string]$ProfileId = 'auto',
+        [string]$ProfilesDir = (Join-Path $PSScriptRoot 'profiles'),
+        [psobject]$HostFingerprint = $null
     )
 
-    $list = Get-PcTuneProtectedDenylist
+    if (-not (Test-Path -LiteralPath $ProfilesDir)) {
+        throw "Profiles directory not found: $ProfilesDir"
+    }
 
-    if (-not [string]::IsNullOrWhiteSpace($Category)) {
-        foreach ($cat in $list.Categories) {
-            if ($Category -ieq $cat -or $Category -like "*$cat*") {
-                return [PSCustomObject]@{
-                    Protected = $true
-                    Reason    = "Protected category '$cat' matched '$Category'"
+    $allProfiles = @()
+    foreach ($file in Get-ChildItem -LiteralPath $ProfilesDir -Filter '*.psd1' -File) {
+        $data = Import-PowerShellDataFile -LiteralPath $file.FullName
+        $data['__SourcePath'] = $file.FullName
+        $allProfiles += $data
+    }
+
+    if ($allProfiles.Count -eq 0) {
+        throw "No .psd1 profiles found in $ProfilesDir"
+    }
+
+    $selected = $null
+    $matchReason = ''
+
+    if ($ProfileId -and $ProfileId -ine 'auto') {
+        $selected = $allProfiles | Where-Object { $_.ProfileId -ieq $ProfileId } | Select-Object -First 1
+        if (-not $selected) {
+            throw "Requested ProfileId '$ProfileId' not found in $ProfilesDir"
+        }
+        $matchReason = 'EXPLICIT'
+    } else {
+        if ($null -eq $HostFingerprint) {
+            $HostFingerprint = Get-PcTuneHostFingerprint
+        }
+
+        $bestScore = 0
+        foreach ($prof in $allProfiles) {
+            if ($prof.ProfileId -ieq 'generic-win') { continue }
+            $m = $prof.Match
+            if (-not $m) { continue }
+
+            $score = 0
+            $requiredMiss = $false
+
+            if (-not [string]::IsNullOrWhiteSpace($m.BoardContains)) {
+                if ($HostFingerprint.BoardProduct -like "*$($m.BoardContains)*") {
+                    $score += 50
+                } else {
+                    $requiredMiss = $true
                 }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($m.ModelContains)) {
+                if ($HostFingerprint.Model -like "*$($m.ModelContains)*") {
+                    $score += 30
+                } else {
+                    $requiredMiss = $true
+                }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($m.ManufacturerContains)) {
+                if ($HostFingerprint.Manufacturer -like "*$($m.ManufacturerContains)*" -or
+                    $HostFingerprint.BoardMaker -like "*$($m.ManufacturerContains)*") {
+                    $score += 15
+                } else {
+                    $requiredMiss = $true
+                }
+            }
+            if (-not $requiredMiss -and $m.OsMajor -gt 0 -and $HostFingerprint.OsMajor -eq $m.OsMajor) {
+                $score += 5
+            }
+            if (-not $requiredMiss -and $m.FormFactor -and $m.FormFactor -ine 'Any' -and $HostFingerprint.FormFactor -ieq $m.FormFactor) {
+                $score += 10
+            }
+
+            if (-not $requiredMiss -and $score -gt $bestScore) {
+                $bestScore = $score
+                $selected = $prof
+                $matchReason = "AUTO_MATCH(score=$score)"
+            }
+        }
+
+        if (-not $selected) {
+            $selected = $allProfiles | Where-Object { $_.ProfileId -ieq 'generic-win' } | Select-Object -First 1
+            if (-not $selected) {
+                throw 'No matching host profile and generic-win fallback is missing.'
+            }
+            $matchReason = 'FALLBACK_GENERIC'
+        }
+    }
+
+    $selected['MatchReason'] = $matchReason
+    return [pscustomobject]$selected
+}
+
+function Get-PcTuneProtectedDenylist {
+    <#
+    .SYNOPSIS
+    Returns the immutable base denylist merged with the active host profile's extras.
+    #>
+    [CmdletBinding()]
+    param(
+        [psobject]$Profile = $null
+    )
+
+    $base = Get-PcTuneBaseDenylist
+    $extra = if ($Profile -and $Profile.PSObject.Properties['ProtectedDenylistExtra']) {
+        $Profile.ProtectedDenylistExtra
+    } else {
+        $null
+    }
+
+    $extraSvc = if ($extra -and $extra.ContainsKey('Services')) { [string[]]$extra['Services'] } else { @() }
+    $extraProc = if ($extra -and $extra.ContainsKey('ProcessesAndDrivers')) { [string[]]$extra['ProcessesAndDrivers'] } else { @() }
+    $extraTasks = if ($extra -and $extra.ContainsKey('ScheduledTasks')) { [string[]]$extra['ScheduledTasks'] } else { @() }
+    $extraCats = if ($extra -and $extra.ContainsKey('Categories')) { [string[]]$extra['Categories'] } else { @() }
+
+    return [ordered]@{
+        Services            = Merge-UniqueArray -Base $base.Services -Extra $extraSvc
+        ProcessesAndDrivers = Merge-UniqueArray -Base $base.ProcessesAndDrivers -Extra $extraProc
+        ScheduledTasks      = Merge-UniqueArray -Base $base.ScheduledTasks -Extra $extraTasks
+        Categories          = Merge-UniqueArray -Base $base.Categories -Extra $extraCats
+    }
+}
+
+function Test-PcTuneTargetProtected {
+    <#
+    .SYNOPSIS
+    Checks a target name (NOT a full registry path) against the merged denylist.
+    Prefix match for Services, exact/token match for Processes/Drivers/Tasks/Categories
+    to reduce false positives while preserving strict blocking.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Name,
+        [ValidateSet('Any', 'Service', 'Process', 'ScheduledTask', 'Category')]
+        [string]$Kind = 'Any',
+        [psobject]$Profile = $null
+    )
+
+    $clean = $Name.Trim()
+    # If caller accidentally passed a registry path, extract only the leaf value name for comparison.
+    if ($clean -match '\\([^\\]+)$' -and ($clean -match '^HK(CU|LM|CR|U):')) {
+        $clean = $Matches[1]
+    }
+
+    $deny = Get-PcTuneProtectedDenylist -Profile $Profile
+
+    if ($Kind -in 'Any', 'Service') {
+        foreach ($svc in $deny.Services) {
+            if ($clean -ieq $svc -or $clean -like "$svc*") {
+                return [pscustomobject]@{ Protected = $true; Kind = 'Service'; MatchedRule = $svc; Target = $clean }
+            }
+        }
+    }
+    if ($Kind -in 'Any', 'Process') {
+        foreach ($proc in $deny.ProcessesAndDrivers) {
+            $esc = [regex]::Escape($proc)
+            if ($clean -ieq $proc -or $clean -match "(^|[^a-zA-Z0-9])$esc($|[^a-zA-Z0-9])" -or $clean -like "$proc*") {
+                return [pscustomobject]@{ Protected = $true; Kind = 'Process'; MatchedRule = $proc; Target = $clean }
+            }
+        }
+    }
+    if ($Kind -in 'Any', 'ScheduledTask') {
+        foreach ($task in $deny.ScheduledTasks) {
+            if ($clean -ieq $task -or $clean -like "*$task*") {
+                return [pscustomobject]@{ Protected = $true; Kind = 'ScheduledTask'; MatchedRule = $task; Target = $clean }
+            }
+        }
+    }
+    if ($Kind -in 'Any', 'Category') {
+        foreach ($cat in $deny.Categories) {
+            if ($clean -ieq $cat) {
+                return [pscustomobject]@{ Protected = $true; Kind = 'Category'; MatchedRule = $cat; Target = $clean }
             }
         }
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($Name)) {
-        foreach ($svc in $list.Services) {
-            if ($Name -ieq $svc -or $Name -like "$svc*") {
-                return [PSCustomObject]@{
-                    Protected = $true
-                    Reason    = "Protected Windows service '$svc' matched '$Name'"
-                }
-            }
-        }
-        foreach ($proc in $list.ProcessesAndDrivers) {
-            if ($Name -ieq $proc -or $Name -like "*$proc*") {
-                return [PSCustomObject]@{
-                    Protected = $true
-                    Reason    = "Protected process/driver '$proc' matched '$Name'"
-                }
-            }
-        }
-        foreach ($task in $list.ScheduledTasks) {
-            if ($Name -ieq $task -or $Name -like "*$task*") {
-                return [PSCustomObject]@{
-                    Protected = $true
-                    Reason    = "Protected scheduled task '$task' matched '$Name'"
-                }
-            }
-        }
-    }
-
-    return [PSCustomObject]@{
-        Protected = $false
-        Reason    = 'Not in immutable protected denylist'
-    }
+    return [pscustomobject]@{ Protected = $false; Kind = $Kind; MatchedRule = ''; Target = $clean }
 }
 
 function Test-IsAdmin {
     [CmdletBinding()]
     param()
     try {
-        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($id)
         return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    }
-    catch {
+    } catch {
         return $false
     }
 }
 
 function Invoke-WithTimeout {
+    <#
+    .SYNOPSIS
+    Runs a ScriptBlock in an isolated background runspace/job with a strict timeout.
+    Prevents hanging WMI/storage calls from stalling diagnostics.
+    #>
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $true)]
+        [Parameter(Mandatory)]
         [scriptblock]$ScriptBlock,
-
-        [Parameter(Mandatory = $false)]
-        [int]$TimeoutSeconds = 8,
-
-        [Parameter(Mandatory = $false)]
-        [object]$FallbackValue = $null,
-
-        [Parameter(Mandatory = $false)]
+        [int]$TimeoutSec = 8,
         [object[]]$ArgumentList = @()
     )
 
-    $proc = $null
-    $tmpBase = Join-Path ([System.IO.Path]::GetTempPath()) ('pctune-to-' + [guid]::NewGuid().ToString('N').Substring(0, 10))
-    $outFile = "$tmpBase.out"
-    $errFile = "$tmpBase.err"
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $ps = [powershell]::Create()
     try {
-        $exe = if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' }
-        $argJson = ConvertTo-Json -InputObject @($ArgumentList) -Depth 6 -Compress
-        $argJsonB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($argJson))
-        $inner = @"
-`$ErrorActionPreference = 'Stop'
-`$__args = ConvertFrom-Json ([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$argJsonB64')))
-`$__res = & { $($ScriptBlock.ToString()) } @__args
-if (`$null -ne `$__res) { ConvertTo-Json -InputObject @(`$__res) -Depth 6 -Compress }
-"@
-        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($inner))
-
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $exe
-        $psi.Arguments = "-NoProfile -NonInteractive -EncodedCommand $encoded"
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-
-        $proc = New-Object System.Diagnostics.Process
-        $proc.StartInfo = $psi
-
-        $stdoutBuilder = New-Object System.Text.StringBuilder
-        $stderrBuilder = New-Object System.Text.StringBuilder
-        $outTask = $null
-        $errTask = $null
-
-        [void]$proc.Start()
-        $outTask = $proc.StandardOutput.ReadToEndAsync()
-        $errTask = $proc.StandardError.ReadToEndAsync()
-
-        $finished = $proc.WaitForExit($TimeoutSeconds * 1000)
-        if (-not $finished) {
-            try { $proc.Kill() } catch {}
-            return [PSCustomObject]@{
-                TimedOut = $true
-                Error    = "Probe exceeded timeout (${TimeoutSeconds}s)"
-                Value    = $FallbackValue
+        [void]$ps.AddScript($ScriptBlock)
+        foreach ($arg in $ArgumentList) {
+            [void]$ps.AddArgument($arg)
+        }
+        $iar = $ps.BeginInvoke()
+        if ($iar.AsyncWaitHandle.WaitOne([TimeSpan]::FromSeconds($TimeoutSec))) {
+            $res = $ps.EndInvoke($iar)
+            $errMsg = if ($ps.Streams.Error.Count -gt 0) {
+                ($ps.Streams.Error | ForEach-Object { $_.ToString() }) -join '; '
+            } else { '' }
+            $sw.Stop()
+            return [pscustomobject]@{
+                Status     = if ($errMsg -and $null -eq $res) { 'ERROR' } else { 'OK' }
+                TimedOut   = $false
+                ElapsedMs  = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+                Result     = $res
+                Error      = $errMsg
+            }
+        } else {
+            $sw.Stop()
+            try { $ps.BeginStop($null, $null) | Out-Null } catch {}
+            return [pscustomobject]@{
+                Status     = 'TIMEOUT'
+                TimedOut   = $true
+                ElapsedMs  = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+                Result     = $null
+                Error      = "Timed out after ${TimeoutSec}s"
             }
         }
-
-        [void]$proc.WaitForExit()
-        $stdout = if ($outTask.Wait(1000)) { $outTask.Result } else { '' }
-        $stderr = if ($errTask.Wait(1000)) { $errTask.Result } else { '' }
-
-        if ($proc.ExitCode -ne 0) {
-            $errMsg = if (-not [string]::IsNullOrWhiteSpace($stderr)) { $stderr.Trim() } else { "Child process exited with code $($proc.ExitCode)" }
-            return [PSCustomObject]@{
-                TimedOut = $false
-                Error    = $errMsg
-                Value    = $FallbackValue
-            }
+    } catch {
+        $sw.Stop()
+        return [pscustomobject]@{
+            Status     = 'ERROR'
+            TimedOut   = $false
+            ElapsedMs  = [math]::Round($sw.Elapsed.TotalMilliseconds, 1)
+            Result     = $null
+            Error      = $_.Exception.Message
         }
-
-        if ([string]::IsNullOrWhiteSpace($stdout)) {
-            return [PSCustomObject]@{
-                TimedOut = $false
-                Error    = $null
-                Value    = $FallbackValue
-            }
-        }
-
-        $parsed = $stdout.Trim() | ConvertFrom-Json
-        return [PSCustomObject]@{
-            TimedOut = $false
-            Error    = $null
-            Value    = $parsed
-        }
-    }
-    catch {
-        return [PSCustomObject]@{
-            TimedOut = $false
-            Error    = $_.Exception.Message
-            Value    = $FallbackValue
-        }
-    }
-    finally {
-        if ($null -ne $proc) {
-            try { $proc.Dispose() } catch {}
-        }
-        Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+    } finally {
+        try { $ps.Dispose() } catch {}
     }
 }
 
 function Protect-SanitizedText {
+    <#
+    .SYNOPSIS
+    Redacts PII, host identifiers, non-Users workspace roots, 8.3 short paths,
+    emails, MACs, LAN/Tailscale/public IPv4, and IPv6 addresses.
+    #>
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $false)]
-        [AllowNull()]
         [AllowEmptyString()]
+        [AllowNull()]
         [string]$Text
     )
 
-    if ([string]::IsNullOrEmpty($Text)) { return $Text }
-
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
     $out = $Text
 
-    # Mask user profile path before raw username to avoid partial replacements
-    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
-        $escProfile = [regex]::Escape($env:USERPROFILE)
-        $out = [regex]::Replace($out, $escProfile, 'C:\Users\<USER>', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-        $fwdProfile = [regex]::Escape($env:USERPROFILE.Replace('\', '/'))
-        $out = [regex]::Replace($out, $fwdProfile, 'C:/Users/<USER>', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    # User profile & Users\<name> including 8.3 short names (e.g. KIMYOO~1)
+    if ($env:USERPROFILE) {
+        $out = [regex]::Replace($out, [regex]::Escape($env:USERPROFILE), '<USERPROFILE>', 'IgnoreCase')
     }
+    $out = [regex]::Replace($out, '\b([A-Za-z]:\\Users\\)[^\\/:*?"<>|\r\n]+', '$1<USER>', 'IgnoreCase')
+    $out = [regex]::Replace($out, '\b([A-Za-z]:\\(?:D_Workspace|Workspace|Users)[^\\/:*?"<>|\r\n]*\\)[^\\/:*?"<>|\r\n]+', '<WORKSPACE>', 'IgnoreCase')
 
-    # Mask any non-system C:\Users\<name> segment including Windows 8.3 short names (e.g. SHORTN~1)
-    $out = [regex]::Replace(
-        $out,
-        '(?i)([A-Z]:\\Users\\)(?!Public\\|Default\\|All Users\\|<USER>\\)[^\\/:*?"<>|\r\n]+',
-        '${1}<USER>'
-    )
-    $out = [regex]::Replace(
-        $out,
-        '(?i)([A-Z]:/Users/)(?!Public/|Default/|All Users/|<USER>/)[^\\/:*?"<>|\r\n]+',
-        '${1}<USER>'
-    )
+    # Emails
+    $out = [regex]::Replace($out, '[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}', '<EMAIL>')
 
-    if (-not [string]::IsNullOrWhiteSpace($env:USERNAME) -and $env:USERNAME.Length -ge 2) {
-        $escUser = [regex]::Escape($env:USERNAME)
-        $out = [regex]::Replace($out, "\b$escUser\b", '<USER>', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-    }
-
-    if (-not [string]::IsNullOrWhiteSpace($env:COMPUTERNAME) -and $env:COMPUTERNAME.Length -ge 2) {
-        $escHost = [regex]::Escape($env:COMPUTERNAME)
-        $out = [regex]::Replace($out, "\b$escHost\b", '<HOST>', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
-    }
-
-    # Mask MAC addresses (colon or hyphen separated)
+    # MAC addresses
     $out = [regex]::Replace($out, '\b([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b', '<MAC>')
 
-    # Mask private RFC1918 and Tailscale CGNAT IPv4 addresses (keep 1.1.1.1 / 8.8.8.8 probe targets intact)
-    $out = [regex]::Replace($out, '\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b', '<LAN_IP>')
-    $out = [regex]::Replace($out, '\b192\.168\.\d{1,3}\.\d{1,3}\b', '<LAN_IP>')
-    $out = [regex]::Replace($out, '\b172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}\b', '<LAN_IP>')
-    $out = [regex]::Replace($out, '\b100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b', '<TS_IP>')
+    # IPv4 (RFC1918, loopback excluded? keep 1.1.1.1 / 8.8.8.8 diagnostic targets intact!)
+    $out = [regex]::Replace($out, '\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b', '<LAN_IP>')
+    $out = [regex]::Replace($out, '\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b', '<TAILNET_IP>')
+
+    # IPv6 (compressed or full)
+    $out = [regex]::Replace($out, '\b(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}\b|\b(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5}\b|\bfe80::[0-9A-Fa-f:%]+\b', '<IPV6>')
+
+    # Username / ComputerName / UserDomain (also match inside concatenated identifiers like foo_USER)
+    if ($env:USERNAME -and $env:USERNAME.Length -ge 3 -and $env:USERNAME -ine 'Administrator' -and $env:USERNAME -ine 'Default') {
+        $escUser = [regex]::Escape($env:USERNAME)
+        $out = [regex]::Replace($out, $escUser, '<USER>', 'IgnoreCase')
+    }
+    if ($env:COMPUTERNAME -and $env:COMPUTERNAME.Length -ge 3) {
+        $escHost = [regex]::Escape($env:COMPUTERNAME)
+        $out = [regex]::Replace($out, $escHost, '<HOST>', 'IgnoreCase')
+    }
+    if ($env:USERDOMAIN -and $env:USERDOMAIN.Length -ge 3 -and $env:USERDOMAIN -ine 'WORKGROUP' -and $env:USERDOMAIN -ine 'NT AUTHORITY') {
+        $escDom = [regex]::Escape($env:USERDOMAIN)
+        $out = [regex]::Replace($out, "\b$escDom\\", '<DOMAIN>\', 'IgnoreCase')
+    }
 
     return $out
 }
 
-function Get-PcTuneBackupReadiness {
+function Protect-SanitizedObject {
+    <#
+    .SYNOPSIS
+    Recursively sanitizes string leaves inside hashtables, PSCustomObjects, and arrays.
+    #>
     [CmdletBinding()]
     param(
-        [int]$ProbeTimeoutSec = 6
+        [AllowNull()]
+        [object]$InputObject
     )
 
-    # 1. System Restore Policy (DisableSR)
+    if ($null -eq $InputObject) { return $null }
+    if ($InputObject -is [string]) { return (Protect-SanitizedText -Text $InputObject) }
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        $copy = [ordered]@{}
+        foreach ($k in $InputObject.Keys) {
+            $copy[$k] = Protect-SanitizedObject -InputObject $InputObject[$k]
+        }
+        return $copy
+    }
+    if ($InputObject -is [System.Collections.IEnumerable] -and -not ($InputObject -is [psobject] -and $InputObject.PSObject.Properties.Count -gt 0 -and -not ($InputObject -is [array]))) {
+        $arr = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($el in $InputObject) {
+            $arr.Add((Protect-SanitizedObject -InputObject $el))
+        }
+        return $arr.ToArray()
+    }
+    if ($InputObject -is [psobject] -and $InputObject.GetType().Name -eq 'PSCustomObject') {
+        $copy = [ordered]@{}
+        foreach ($prop in $InputObject.PSObject.Properties) {
+            $copy[$prop.Name] = Protect-SanitizedObject -InputObject $prop.Value
+        }
+        return [pscustomobject]$copy
+    }
+    return $InputObject
+}
+
+function Get-PcTuneBackupReadiness {
+    <#
+    .SYNOPSIS
+    Inspects System Restore policy, restore point availability, optional backup task
+    (from active profile), and protected service health.
+    #>
+    [CmdletBinding()]
+    param(
+        [psobject]$Profile = $null
+    )
+
+    $isAdmin = Test-IsAdmin
     $disableSR = $null
     try {
-        $srKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore'
-        if (Test-Path -LiteralPath $srKey) {
-            $srProp = Get-ItemProperty -LiteralPath $srKey -Name 'DisableSR' -ErrorAction SilentlyContinue
-            if ($null -ne $srProp) { $disableSR = [int]$srProp.DisableSR }
+        $srProp = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' -Name 'DisableSR' -ErrorAction SilentlyContinue
+        if ($null -ne $srProp -and $null -ne $srProp.DisableSR) {
+            $disableSR = [int]$srProp.DisableSR
         }
-    }
-    catch {
-        $disableSR = $null
-    }
+    } catch {}
 
-    # 2. System Restore Points (only when policy allows and elevated)
-    $isAdmin = Test-IsAdmin
-    $restorePointsStatus = 'SKIPPED'
-    $restorePointCount = 0
+    $rpCount = $null
+    $rpStatus = 'UNKNOWN'
     if ($disableSR -eq 1) {
-        $restorePointsStatus = 'DISABLED_BY_POLICY'
-    }
-    elseif (-not $isAdmin) {
-        $restorePointsStatus = 'REQUIRES_ADMIN_TO_QUERY'
-    }
-    else {
-        $rpRes = Invoke-WithTimeout -TimeoutSeconds $ProbeTimeoutSec -FallbackValue @() -ScriptBlock {
-            @(Get-ComputerRestorePoint -ErrorAction Stop | Select-Object SequenceNumber, Description, CreationTime)
-        }
-        if ($rpRes.TimedOut) {
-            $restorePointsStatus = 'TIMEOUT'
-        }
-        elseif ($rpRes.Error) {
-            $restorePointsStatus = "ERROR: $($rpRes.Error)"
-        }
-        else {
-            $pts = @($rpRes.Value)
-            $restorePointCount = $pts.Count
-            $restorePointsStatus = 'AVAILABLE'
+        $rpStatus = 'DISABLED_BY_POLICY'
+    } elseif (-not $isAdmin) {
+        $rpStatus = 'REQUIRES_ADMIN_TO_QUERY'
+    } else {
+        try {
+            $rps = @(Get-ComputerRestorePoint -ErrorAction Stop)
+            $rpCount = $rps.Count
+            $rpStatus = if ($rpCount -gt 0) { 'AVAILABLE' } else { 'NONE_FOUND' }
+        } catch {
+            $rpStatus = "QUERY_ERROR: $($_.Exception.Message)"
         }
     }
 
-    # 3. Scheduled System Image Backup task (fast Schedule.Service COM)
-    $backupTask = [PSCustomObject]@{
-        TaskName       = 'Windows-Daily-SystemImage-Backup'
-        Found          = $false
-        State          = 'NOT_FOUND'
-        LastRunTime    = $null
-        LastTaskResult = $null
-    }
-    try {
-        $stateMap = @{ 0 = 'Unknown'; 1 = 'Disabled'; 2 = 'Queued'; 3 = 'Ready'; 4 = 'Running' }
-        $svc = New-Object -ComObject 'Schedule.Service'
-        $svc.Connect()
-        $t = $svc.GetFolder('\').GetTask('Windows-Daily-SystemImage-Backup')
-        if ($null -ne $t) {
-            $rawState = [int]$t.State
-            $stateText = if ($stateMap.ContainsKey($rawState)) { $stateMap[$rawState] } else { [string]$rawState }
-            $lastRun = $null
-            try {
-                if ($t.LastRunTime -and $t.LastRunTime.Year -gt 1999) {
-                    $lastRun = $t.LastRunTime.ToString('yyyy-MM-dd HH:mm:ss')
-                }
-            }
-            catch {}
-            $backupTask = [PSCustomObject]@{
-                TaskName       = $t.Name
-                Found          = $true
-                State          = $stateText
-                LastRunTime    = $lastRun
-                LastTaskResult = $t.LastTaskResult
-            }
-        }
-    }
-    catch {
-        $msg = [string]$_.Exception.Message
-        $hr = $_.Exception.HResult
-        if ($hr -eq -2147024891 -or $msg -match '0x80070005|Access is denied|액세스가 거부') {
-            $backupTask.Found = $null
-            $backupTask.State = 'REQUIRES_ADMIN_TO_QUERY'
-        }
-        elseif ($hr -eq -2147024894 -or $msg -match '0x80070002|cannot find|찾을 수 없') {
-            $backupTask.Found = $false
-            $backupTask.State = 'NOT_FOUND'
-        }
-        else {
-            $backupTask.Found = $null
-            $backupTask.State = "QUERY_ERROR: $msg"
-        }
+    $expectedTask = ''
+    if ($Profile -and $Profile.RestorePolicy -and $Profile.RestorePolicy.ExpectedBackupTask) {
+        $expectedTask = [string]$Profile.RestorePolicy.ExpectedBackupTask
     }
 
-    # 4. Protected core services (Defender & Windows Update)
-    $protectedServices = @()
-    foreach ($svcName in @('WinDefend', 'wuauserv')) {
-        $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-        if ($null -ne $svc) {
-            $protectedServices += [PSCustomObject]@{
-                Name      = $svc.Name
-                Status    = [string]$svc.Status
-                StartType = [string]$svc.StartType
-                Protected = $true
-            }
-        }
-        else {
-            $protectedServices += [PSCustomObject]@{
-                Name      = $svcName
-                Status    = 'NOT_FOUND'
-                StartType = 'UNKNOWN'
-                Protected = $true
+    $backupTaskStatus = 'NOT_CONFIGURED'
+    if (-not [string]::IsNullOrWhiteSpace($expectedTask)) {
+        try {
+            $sched = New-Object -ComObject 'Schedule.Service'
+            $sched.Connect()
+            $task = $sched.GetFolder('\').GetTask($expectedTask)
+            $backupTaskStatus = "FOUND(State=$($task.State))"
+        } catch {
+            $msg = $_.Exception.Message
+            if ($msg -match '0x80070005|Access is denied|거부') {
+                $backupTaskStatus = 'REQUIRES_ADMIN_TO_QUERY'
+            } else {
+                $backupTaskStatus = 'NOT_FOUND'
             }
         }
     }
 
-    return [PSCustomObject]@{
+    $protectedSvcStates = @()
+    foreach ($svcName in @('WinDefend', 'wuauserv', 'UsoSvc')) {
+        $s = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+        if ($s) {
+            $protectedSvcStates += [pscustomobject]@{
+                Name      = $s.Name
+                Status    = [string]$s.Status
+                StartType = [string]$s.StartType
+            }
+        }
+    }
+
+    $canCreateRp = ($isAdmin -and $disableSR -ne 1)
+    return [pscustomobject]@{
         IsAdmin                = $isAdmin
-        DisableSRPolicy        = $disableSR
-        RestorePointsStatus    = $restorePointsStatus
-        RestorePointCount      = $restorePointCount
-        SystemImageBackupTask  = $backupTask
-        ProtectedServices      = $protectedServices
+        DisableSRPolicy        = if ($null -eq $disableSR) { 'NOT_SET' } else { [string]$disableSR }
+        RestorePointCount      = $rpCount
+        RestorePointsStatus    = $rpStatus
+        CanCreateRestorePoint  = $canCreateRp
+        ExpectedBackupTask     = $expectedTask
+        BackupTaskStatus       = $backupTaskStatus
         SnapshotFallbackActive = $true
+        ProtectedServices      = $protectedSvcStates
     }
 }
 
+function Get-PowerShellRunner {
+    <#
+    .SYNOPSIS
+    Returns pwsh if installed, else Windows PowerShell 5.1 full executable path.
+    #>
+    [CmdletBinding()]
+    param()
+
+    $pwsh = Get-Command -Name 'pwsh' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($pwsh) {
+        return $pwsh.Source
+    }
+    $ps5 = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (Test-Path -LiteralPath $ps5) {
+        return $ps5
+    }
+    return 'powershell.exe'
+}
+
 Export-ModuleMember -Function @(
+    'Resolve-SystemExe',
+    'Get-PcTuneBaseDenylist',
+    'Get-PcTuneHostFingerprint',
+    'Import-PcTuneProfile',
     'Get-PcTuneProtectedDenylist',
     'Test-PcTuneTargetProtected',
     'Test-IsAdmin',
     'Invoke-WithTimeout',
     'Protect-SanitizedText',
-    'Get-PcTuneBackupReadiness'
+    'Protect-SanitizedObject',
+    'Get-PcTuneBackupReadiness',
+    'Get-PowerShellRunner'
 )

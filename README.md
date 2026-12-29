@@ -14,14 +14,16 @@
 - **바로가기**: [notebook/README.md](notebook/README.md)
 
 ### 2. [🖥️ 데스크톱 최적화 작업대](desktop/README.md) (`desktop/`)
-- **대상**: 데스크톱 PC 환경 (사양 확인 및 셋업 예정)
-- **주요 내용**: 고성능 연산 환경 및 AI 개발 환경 최적화, 발열 및 오버클러킹/언더볼팅 조율 계획 수립.
+- **대상**: ASRock Z170 Gaming K6 (`BIOS P7.50`) / Intel i7-6700K / DDR4 32GB / GTX 1070 / Windows 10 Education (10.0.19045)
+- **주요 내용**: 고성능 전원/네트워크 저지연(`Killer E2400`) 튜닝, 마우스 가속·브라우저 백그라운드 최적화, 9영역 기준선/사후 진단 기록.
+- **최신 진단 리포트**: [diagnostic_report_2026-12-29_after.md](desktop/00_Project_Management/diagnostic_report_2026-12-29_after.md) (기준선: [diagnostic_report_2026-12-29.md](desktop/00_Project_Management/diagnostic_report_2026-12-29.md))
 - **바로가기**: [desktop/README.md](desktop/README.md)
 
-### 3. [🧰 PC 진단·안전 튜닝 스위트](tools/pc-tune/) (`tools/pc-tune/`)
-- **구성**: 7영역 읽기 전용 진단([`Invoke-PcDiagnostic.ps1`](tools/pc-tune/Invoke-PcDiagnostic.ps1)) · 안전 게이트 적용/롤백([`Invoke-PcTuneAction.ps1`](tools/pc-tune/Invoke-PcTuneAction.ps1)) · 공통 보호 목록/타임아웃/마스킹 모듈([`PcTune.Common.psm1`](tools/pc-tune/PcTune.Common.psm1)) · 자동 검증([`Test-PcTuneSuite.ps1`](tools/pc-tune/Test-PcTuneSuite.ps1))
+### 3. [🧰 PC 진단·안전 튜닝 스위트 (`pc-tune v2`)](tools/pc-tune/) (`tools/pc-tune/`)
+- **구조**: 공통 코어 + 선언형 호스트 프로파일(`profiles/desktop-z170.psd1`, `profiles/notebook-gl75.psd1`, `profiles/generic-win.psd1`) 분리로 **`주체 ≠ 표본`** 교차 오염 방지
+- **구성**: 9영역 읽기 전용 진단([`Invoke-PcDiagnostic.ps1`](tools/pc-tune/Invoke-PcDiagnostic.ps1)) · 안전 게이트 적용/롤백([`Invoke-PcTuneAction.ps1`](tools/pc-tune/Invoke-PcTuneAction.ps1)) · 공통 보호 목록/System32 해석/익명화 v2 모듈([`PcTune.Common.psm1`](tools/pc-tune/PcTune.Common.psm1)) · 자동 검증([`Test-PcTuneSuite.ps1`](tools/pc-tune/Test-PcTuneSuite.ps1))
 - **AI 프롬프트 플레이북**: [prompts/pc-tune-prompt.md](prompts/pc-tune-prompt.md) (저장소 통합형 + 범용 한/영 독립형)
-- **최신 기준선 진단 리포트**: [diagnostic_report_2026-12-29.md](notebook/00_Project_Management/diagnostic_report_2026-12-29.md) (2026-12-29 읽기 전용 실측, 익명화)
+- **노트북 기준선 리포트**: [diagnostic_report_2026-12-29.md](notebook/00_Project_Management/diagnostic_report_2026-12-29.md) (2026-12-29 읽기 전용 실측, 익명화)
 
 ---
 
