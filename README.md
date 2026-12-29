@@ -16,7 +16,7 @@
 ### 2. [🖥️ 데스크톱 최적화 작업대](desktop/README.md) (`desktop/`)
 - **대상**: ASRock Z170 Gaming K6 (`BIOS P7.50`) / Intel i7-6700K / DDR4 32GB / GTX 1070 / Windows 10 Education (10.0.19045)
 - **주요 내용**: 고성능 전원/네트워크 저지연(`Killer E2400`) 튜닝, 마우스 가속·브라우저 백그라운드 최적화, 9영역 기준선/사후 진단 기록.
-- **최신 진단 리포트**: [diagnostic_report_2026-12-29_after.md](desktop/00_Project_Management/diagnostic_report_2026-12-29_after.md) (기준선: [diagnostic_report_2026-12-29.md](desktop/00_Project_Management/diagnostic_report_2026-12-29.md))
+- **최신 진단 리포트**: [diagnostic_report_2026-12-29_gaming.md](desktop/00_Project_Management/diagnostic_report_2026-12-29_gaming.md) (기준선: [diagnostic_report_2026-12-29.md](desktop/00_Project_Management/diagnostic_report_2026-12-29.md), 안전 적용 후: [diagnostic_report_2026-12-29_after.md](desktop/00_Project_Management/diagnostic_report_2026-12-29_after.md))
 - **바로가기**: [desktop/README.md](desktop/README.md)
 
 ### 3. [🧰 PC 진단·안전 튜닝 스위트 (`pc-tune v2`)](tools/pc-tune/) (`tools/pc-tune/`)

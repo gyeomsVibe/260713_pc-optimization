@@ -12,14 +12,14 @@
   ExpectedPowerPolicy = @{
     SchemeGuid = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
     SchemeName = 'High Performance'
-    MinProcessorStateAC = 10
+    MinProcessorStateAC = 100
     ProcessorBoostModeAC = 2
   }
   NetworkBaseline = @{
     PrimaryType = 'Ethernet'
     NicNamePattern = 'Killer E2400'
     ExpectNetworkThrottlingIndex = '0xffffffff'
-    ExpectSystemResponsiveness = 0
+    ExpectSystemResponsiveness = 10
     ExpectTcpAckFrequency = 1
     ExpectTcpNoDelay = 1
   }
@@ -30,7 +30,7 @@
   ProtectedDenylistExtra = @{
     Services = @('Killer', 'Acronis', 'AcrSch2Svc')
     ProcessesAndDrivers = @('XTU', 'Afterburner', 'RivaTuner', 'RTSS', 'ASRock', 'ATuning')
-    ScheduledTasks = @()
+    ScheduledTasks = @('CrimsonDesert-GPU-PowerCap85', 'CrimsonDesert-RSI-Watcher', 'CrimsonDesert-RSI-Periodic')
     Categories = @('BIOS', 'UEFI_OC', 'XMP', 'KillerNIC')
   }
   ForbiddenArtifacts = @(
