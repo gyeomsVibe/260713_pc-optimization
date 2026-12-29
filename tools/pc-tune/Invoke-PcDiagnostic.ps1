@@ -1,1061 +1,1076 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    100% Read-Only 7-Domain PC Diagnostic & Priority Report Engine.
+    100% read-only 9-domain Windows PC diagnostic engine (pc-tune v2).
+    Separates Core logic from Host Profiles (notebook / desktop / generic) so
+    one PC's assumptions never leak into another.
 
 .DESCRIPTION
-    Collects measured system baselines across 7 domains without changing any
-    Windows setting, registry value, service, startup entry, or user file:
-      D1_HardwarePower
-      D2_NetworkLatency
-      D3_BrowserAndAiMemory
-      D4_InputMouseStutter
-      D5_StartupAndTasks
-      D6_StorageAndCaches
-      D7_SafetyReadiness
+    Domains:
+      D1_HardwarePower       - CPU/RAM/Board/BIOS/OS, profile-driven power policy, Pagefile & Commit Charge
+      D2_NetworkLatency      - Ethernet/Wi-Fi auto-branch, bilingual netsh, NetworkThrottlingIndex ($null-safe), Nagle, Ping/DNS
+      D3_BrowserAndAiMemory  - Browser & AI/dev runtime RAM grouping (zero cookie/profile access)
+      D4_InputMouseStutter   - DPC/Interrupt %, MouseSpeed/Threshold1/Threshold2
+      D5_StartupAndTasks     - HKCU/HKLM/WOW64/StartupFolder + recursive Task Scheduler scan
+      D6_StorageAndCaches    - DriveInfo (0 GB anomaly), TRIM (=0 enabled), PhysicalDisk/SMART, forbidden cross-BIOS artifacts
+      D7_SafetyReadiness     - DisableSR, RestorePoints, WinDefend, wuauserv, profile backup task
+      D8_GpuThermalOcSafety  - nvidia-smi telemetry (temp/VRAM/power/clocks), HAGS, BIOS drift (read-only)
+      D9_OsIntegrityAndDrift - Optional -DeepScan DISM /CheckHealth & sfc /verifyonly + doc drift checks
 
 .EXAMPLE
-    pwsh -NoProfile -File .\tools\pc-tune\Invoke-PcDiagnostic.ps1 -Sanitize -OutputMarkdownPath .\notebook\00_Project_Management\diagnostic_report_2026-12-29.md
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/pc-tune/Invoke-PcDiagnostic.ps1 -Sanitize
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $false)]
+    [string]$ProfileId = 'auto',
     [string]$OutputJsonPath = '',
-
-    [Parameter(Mandatory = $false)]
     [string]$OutputMarkdownPath = '',
-
-    [Parameter(Mandatory = $false)]
     [switch]$Sanitize,
-
-    [Parameter(Mandatory = $false)]
     [int]$ProbeTimeoutSec = 8,
-
-    [Parameter(Mandatory = $false)]
     [switch]$DeepScan,
-
-    [Parameter(Mandatory = $false)]
     [switch]$Quiet
 )
 
-$ErrorActionPreference = 'Continue'
-$stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
 
 $modulePath = Join-Path $PSScriptRoot 'PcTune.Common.psm1'
-Import-Module -Name $modulePath -Force -ErrorAction Stop
+Import-Module -Name $modulePath -Force
 
-$findings = New-Object System.Collections.Generic.List[object]
+$swTotal = [System.Diagnostics.Stopwatch]::StartNew()
+$nowIso = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
+$todayStamp = (Get-Date).ToString('yyyy-MM-dd')
 
+$hostFp = Get-PcTuneHostFingerprint
+$profileObj = Import-PcTuneProfile -ProfileId $ProfileId -HostFingerprint $hostFp
+$denylist = Get-PcTuneProtectedDenylist -Profile $profileObj
+$isAdmin = Test-IsAdmin
+
+$powercfgExe = Resolve-SystemExe -Name 'powercfg.exe'
+$netshExe    = Resolve-SystemExe -Name 'netsh.exe'
+$fsutilExe   = Resolve-SystemExe -Name 'fsutil.exe'
+$nvsmiExe    = Resolve-SystemExe -Name 'nvidia-smi.exe'
+$dismExe     = Resolve-SystemExe -Name 'dism.exe'
+$sfcExe      = Resolve-SystemExe -Name 'sfc.exe'
+
+$findings = New-Object 'System.Collections.Generic.List[object]'
 function Add-Finding {
     param(
-        [string]$Id,
-        [string]$Domain,
-        [ValidateSet('P0_CRITICAL', 'P1_HIGH', 'P2_MEDIUM', 'INFO', 'OK')]
-        [string]$Severity,
-        [string]$Title,
-        [string]$Evidence,
-        [string]$RecommendedAction,
+        [Parameter(Mandatory)][string]$Domain,
+        [Parameter(Mandatory)][string]$Id,
+        [Parameter(Mandatory)][ValidateSet('P0_CRITICAL', 'P1_HIGH', 'P2_MEDIUM', 'INFO', 'OK')][string]$Severity,
+        [Parameter(Mandatory)][string]$Title,
+        [Parameter(Mandatory)][string]$Evidence,
         [string]$ActionId = 'NONE',
-        [string]$RollbackMethod = 'N/A',
-        [bool]$RequiresAdmin = $false
+        [string]$Target = '',
+        [string]$Recommendation = ''
     )
-    $findings.Add([PSCustomObject]@{
-            Id                = $Id
-            Domain            = $Domain
-            Severity          = $Severity
-            Title             = $Title
-            Evidence          = $Evidence
-            RecommendedAction = $RecommendedAction
-            ActionId          = $ActionId
-            RollbackMethod    = $RollbackMethod
-            RequiresAdmin     = $RequiresAdmin
-        }) | Out-Null
+    $findings.Add([pscustomobject]@{
+        Domain         = $Domain
+        Id             = $Id
+        Severity       = $Severity
+        Title          = $Title
+        Evidence       = $Evidence
+        ActionId       = $ActionId
+        Target         = $Target
+        Recommendation = $Recommendation
+    })
 }
 
-function Get-PowerSchemeInfo {
-    $activeGuid = $null
-    $activeName = 'UNKNOWN'
-    $activeLine = (& powercfg /getactivescheme 2>$null) -join ' '
-    if ($activeLine -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s*\((.+?)\)') {
-        $activeGuid = $Matches[1].ToLower()
-        $activeName = $Matches[2].Trim()
+function Get-PowerSubSettingIndex {
+    param([string]$SubGroup, [string]$SettingGuid)
+    if (-not $powercfgExe) { return $null }
+    $out = & $powercfgExe /q SCHEME_CURRENT $SubGroup $SettingGuid 2>$null
+    if (-not $out) { return $null }
+    $text = $out -join "`n"
+    # Match AC index in both English and Korean Windows output
+    $m = [regex]::Match($text, '(?:Current AC Power Setting Index|현재 AC 전원 설정 색인)\s*:\s*0x([0-9a-fA-F]+)', 'IgnoreCase')
+    if ($m.Success) {
+        return [Convert]::ToInt32($m.Groups[1].Value, 16)
     }
-    elseif ($activeLine -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') {
-        $activeGuid = $Matches[1].ToLower()
-    }
+    return $null
+}
 
-    $schemes = @()
-    $listLines = & powercfg /list 2>$null
-    foreach ($line in $listLines) {
-        if ($line -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s*\((.+?)\)(\s*\*)?') {
-            $schemes += [PSCustomObject]@{
-                Guid   = $Matches[1].ToLower()
+# ==============================================================================
+# D1: Hardware, Power Policy (profile-driven), Pagefile & Commit Charge
+# ==============================================================================
+$cs   = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+$os   = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
+$bios = Get-CimInstance -ClassName Win32_BIOS -ErrorAction SilentlyContinue
+$cpus = @(Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue)
+$gpus = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue)
+$pfs  = @(Get-CimInstance -ClassName Win32_PageFileSetting -ErrorAction SilentlyContinue)
+$pfu  = @(Get-CimInstance -ClassName Win32_PageFileUsage -ErrorAction SilentlyContinue)
+
+$totalRamGb = if ($cs) { [math]::Round($cs.TotalPhysicalMemory / 1GB, 2) } else { 0 }
+$freeRamGb  = if ($os) { [math]::Round($os.FreePhysicalMemory / 1MB, 2) } else { 0 }
+$usedRamGb  = [math]::Round($totalRamGb - $freeRamGb, 2)
+$ramPct     = if ($totalRamGb -gt 0) { [math]::Round(($usedRamGb / $totalRamGb) * 100, 1) } else { 0 }
+
+$commitLimitGb = 0
+$commitUsedGb  = 0
+$commitPct     = 0
+if ($os) {
+    $commitLimitGb = [math]::Round($os.TotalVirtualMemorySize / 1MB, 2)
+    $commitUsedGb  = [math]::Round(($os.TotalVirtualMemorySize - $os.FreeVirtualMemory) / 1MB, 2)
+    if ($commitLimitGb -gt 0) {
+        $commitPct = [math]::Round(($commitUsedGb / $commitLimitGb) * 100, 1)
+    }
+}
+
+$cpuName = ($cpus | ForEach-Object { $_.Name.Trim() }) -join ', '
+$cpuCores = ($cpus | Measure-Object -Property NumberOfCores -Sum).Sum
+$cpuThreads = ($cpus | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum
+$cpuLoad = if ($cpus.Count -gt 0 -and $null -ne $cpus[0].LoadPercentage) { [int]$cpus[0].LoadPercentage } else { -1 }
+$cpuCurMhz = if ($cpus.Count -gt 0) { [int]$cpus[0].CurrentClockSpeed } else { 0 }
+$cpuMaxMhz = if ($cpus.Count -gt 0) { [int]$cpus[0].MaxClockSpeed } else { 0 }
+
+$activeSchemeGuid = ''
+$activeSchemeName = ''
+$schemes = @()
+if ($powercfgExe) {
+    $actLine = (& $powercfgExe /getactivescheme 2>$null) -join ' '
+    if ($actLine -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s+\((.+?)\)') {
+        $activeSchemeGuid = $Matches[1].ToLowerInvariant()
+        $activeSchemeName = $Matches[2].Trim()
+    }
+    $listLines = & $powercfgExe /list 2>$null
+    foreach ($line in @($listLines)) {
+        if ($line -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s+\((.+?)\)(\s*\*)?') {
+            $schemes += [pscustomobject]@{
+                Guid   = $Matches[1].ToLowerInvariant()
                 Name   = $Matches[2].Trim()
-                Active = ($null -ne $Matches[3] -and $Matches[3].Contains('*'))
+                Active = (-not [string]::IsNullOrWhiteSpace($Matches[3]))
             }
         }
     }
+}
 
-    [PSCustomObject]@{
-        ActiveGuid = $activeGuid
-        ActiveName = $activeName
-        Schemes    = $schemes
+$minProcAc = Get-PowerSubSettingIndex -SubGroup 'SUB_PROCESSOR' -SettingGuid 'PROCTHROTTLEMIN'
+$boostModeAc = Get-PowerSubSettingIndex -SubGroup 'SUB_PROCESSOR' -SettingGuid 'be337238-0d82-4146-a960-4f3749d470c7'
+
+$expPower = $profileObj.ExpectedPowerPolicy
+$powerIssues = New-Object 'System.Collections.Generic.List[string]'
+if ($expPower -and -not [string]::IsNullOrWhiteSpace($expPower.SchemeGuid)) {
+    if ($activeSchemeGuid -ine $expPower.SchemeGuid) {
+        $powerIssues.Add("activeScheme=$activeSchemeName($activeSchemeGuid) != expected=$($expPower.SchemeName)($($expPower.SchemeGuid))")
+    }
+}
+if ($expPower -and $null -ne $expPower.MinProcessorStateAC -and $null -ne $minProcAc) {
+    if ($minProcAc -ne [int]$expPower.MinProcessorStateAC) {
+        $powerIssues.Add("MinProcessorStateAC=$minProcAc% != expected=$($expPower.MinProcessorStateAC)%")
+    }
+}
+if ($expPower -and $null -ne $expPower.ProcessorBoostModeAC -and $null -ne $boostModeAc) {
+    if ($boostModeAc -ne [int]$expPower.ProcessorBoostModeAC) {
+        $powerIssues.Add("ProcessorBoostModeAC=$boostModeAc != expected=$($expPower.ProcessorBoostModeAC)")
     }
 }
 
-function Maybe-Sanitize {
-    param([string]$Text)
-    if ($Sanitize) { return (Protect-SanitizedText -Text $Text) }
-    return $Text
+if (-not $powercfgExe) {
+    Add-Finding -Domain 'D1' -Id 'D1-PWR-ERR' -Severity 'INFO' -Title 'powercfg.exe 미발견' -Evidence 'System32 powercfg.exe unavailable'
+} elseif ($powerIssues.Count -gt 0) {
+    Add-Finding -Domain 'D1' -Id 'D1-PWR-01' -Severity 'P1_HIGH' `
+        -Title '전원 정책 기준선 이탈' `
+        -Evidence ($powerIssues -join '; ') `
+        -ActionId 'POWER_APPLY_PROFILE_POLICY' `
+        -Target $expPower.SchemeGuid `
+        -Recommendation "프로파일($($profileObj.ProfileId)) 전원 정책 복원(-DryRun 확인 후 적용)"
+} elseif ($expPower -and [string]::IsNullOrWhiteSpace($expPower.SchemeGuid) -and $activeSchemeGuid -ieq 'a1841308-3541-4fab-bc81-f71556f20b4a') {
+    Add-Finding -Domain 'D1' -Id 'D1-PWR-SAVER' -Severity 'P2_MEDIUM' `
+        -Title '절전 전원 계획 활성화됨' `
+        -Evidence "Active: $activeSchemeName ($activeSchemeGuid)" `
+        -Recommendation '작업 환경에 맞게 균형 조정 또는 고성능 검토'
+} else {
+    Add-Finding -Domain 'D1' -Id 'D1-PWR-OK' -Severity 'OK' `
+        -Title '전원 정책 정상' `
+        -Evidence "Active=$activeSchemeName ($activeSchemeGuid), MinProcAC=$minProcAc%, BoostAC=$boostModeAc"
 }
 
-function Get-DirectorySizeQuick {
-    param(
-        [string]$Path,
-        [int]$TimeoutSeconds = 2,
-        [int]$MaxFiles = 5000,
-        [switch]$Recursive
-    )
-    if (-not (Test-Path -LiteralPath $Path)) {
-        return [PSCustomObject]@{ Path = $Path; Exists = $false; SizeMB = 0; FileCount = 0; Truncated = $false; Status = 'NOT_FOUND' }
-    }
-    $sum = [int64]0
-    $cnt = 0
-    $truncated = $false
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    try {
-        $searchOpt = if ($Recursive) { [System.IO.SearchOption]::AllDirectories } else { [System.IO.SearchOption]::TopDirectoryOnly }
-        if ($Recursive) {
-            $enumOpts = New-Object System.IO.EnumerationOptions
-            $enumOpts.RecurseSubdirectories = $true
-            $enumOpts.IgnoreInaccessible = $true
-            $enumOpts.AttributesToSkip = [System.IO.FileAttributes]::ReparsePoint
-            $enumerable = [System.IO.DirectoryInfo]::new($Path).EnumerateFiles('*', $enumOpts)
-        }
-        else {
-            $enumerable = [System.IO.DirectoryInfo]::new($Path).EnumerateFiles('*', $searchOpt)
-        }
-        foreach ($fi in $enumerable) {
-            $sum += $fi.Length
-            $cnt++
-            if ($cnt -ge $MaxFiles -or $sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
-                $truncated = $true
-                break
+# Check for third-party Driver Booster power plan (INFO only — never auto-delete)
+$dbPlan = $schemes | Where-Object { $_.Name -like '*Driver Booster*' } | Select-Object -First 1
+if ($dbPlan) {
+    Add-Finding -Domain 'D1' -Id 'D1-PWR-3P' -Severity 'INFO' `
+        -Title '서드파티 전원 구성표 존재 (Driver Booster)' `
+        -Evidence "Name=$($dbPlan.Name), Guid=$($dbPlan.Guid), Active=$($dbPlan.Active)" `
+        -Recommendation '미사용 시 수동 제거 여부 검토(자동 삭제 안 함)'
+}
+
+# Protected undervolt tool notice ONLY when present in active profile or running
+$tsProc = Get-Process -Name 'ThrottleStop' -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($tsProc) {
+    Add-Finding -Domain 'D1' -Id 'D1-TS-INFO' -Severity 'INFO' `
+        -Title 'ThrottleStop 실행 중 (보호 유지)' `
+        -Evidence "PID=$($tsProc.Id) — 언더볼팅 설정 보호 대상"
+}
+
+$pfSettingsSummary = if ($pfs.Count -gt 0) {
+    ($pfs | ForEach-Object { "$($_.Name): $($_.InitialSize)-$($_.MaximumSize) MB" }) -join '; '
+} else {
+    'System-Managed (no explicit Win32_PageFileSetting)'
+}
+$pfUsageSummary = if ($pfu.Count -gt 0) {
+    ($pfu | ForEach-Object { "$($_.Name): $($_.CurrentUsage)/$($_.AllocatedBaseSize) MB (Peak $($_.PeakUsage) MB)" }) -join '; '
+} else {
+    'NONE'
+}
+$autoPf = if ($cs) { [bool]$cs.AutomaticManagedPagefile } else { $false }
+
+$d1 = [ordered]@{
+    ProfileId           = $profileObj.ProfileId
+    ProfileMatch        = $profileObj.MatchReason
+    Board               = "$($hostFp.BoardMaker) $($hostFp.BoardProduct)".Trim()
+    SystemModel         = "$($hostFp.Manufacturer) $($hostFp.Model)".Trim()
+    BiosVersion         = if ($bios) { [string]$bios.SMBIOSBIOSVersion } else { '' }
+    BiosDate            = if ($bios -and $bios.ReleaseDate) { $bios.ReleaseDate.ToString('yyyy-MM-dd') } else { '' }
+    OsCaption           = $hostFp.OsCaption
+    OsVersion           = "$($hostFp.OsVersion) (Build $($hostFp.OsBuild))"
+    CpuName             = $cpuName
+    CpuCores            = $cpuCores
+    CpuThreads          = $cpuThreads
+    CpuLoadPct          = $cpuLoad
+    CpuCurrentMhz       = $cpuCurMhz
+    CpuMaxMhz           = $cpuMaxMhz
+    TotalRamGb          = $totalRamGb
+    UsedRamGb           = $usedRamGb
+    FreeRamGb           = $freeRamGb
+    RamUsedPct          = $ramPct
+    CommitUsedGb        = $commitUsedGb
+    CommitLimitGb       = $commitLimitGb
+    CommitUsedPct       = $commitPct
+    ActivePowerGuid     = $activeSchemeGuid
+    ActivePowerName     = $activeSchemeName
+    MinProcessorStateAC = $minProcAc
+    ProcessorBoostAC    = $boostModeAc
+    AvailableSchemes    = $schemes
+    AutoPagefile        = $autoPf
+    PagefileSettings    = $pfSettingsSummary
+    PagefileUsage       = $pfUsageSummary
+    ThrottleStopRunning = [bool]$tsProc
+}
+
+# ==============================================================================
+# D2: Network & Latency (Ethernet/Wi-Fi auto, bilingual netsh, $null-safe NTI)
+# ==============================================================================
+$activeNics = @(Get-CimInstance -ClassName Win32_NetworkAdapter -ErrorAction SilentlyContinue |
+    Where-Object { $_.NetEnabled -eq $true } |
+    ForEach-Object {
+        $guid = [string]$_.GUID
+        $nagleAck = $null
+        $nagleNoDelay = $null
+        if ($guid) {
+            $ifPath = "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$guid"
+            if (Test-Path -LiteralPath $ifPath) {
+                $ifProp = Get-ItemProperty -LiteralPath $ifPath -Name 'TcpAckFrequency', 'TCPNoDelay' -ErrorAction SilentlyContinue
+                if ($ifProp) {
+                    if ($ifProp.PSObject.Properties['TcpAckFrequency']) { $nagleAck = [int]$ifProp.TcpAckFrequency }
+                    if ($ifProp.PSObject.Properties['TCPNoDelay']) { $nagleNoDelay = [int]$ifProp.TCPNoDelay }
+                }
             }
         }
-        $status = if ($Recursive) {
-            if ($truncated) { 'ESTIMATED_TRUNCATED' } else { 'MEASURED' }
-        }
-        else {
-            if ($truncated) { 'TOP_LEVEL_FAST_TRUNCATED' } else { 'TOP_LEVEL_FAST' }
-        }
-        return [PSCustomObject]@{
-            Path      = $Path
-            Exists    = $true
-            SizeMB    = [math]::Round($sum / 1MB, 1)
-            FileCount = $cnt
-            Truncated = $truncated
-            Status    = $status
-        }
-    }
-    catch {
-        return [PSCustomObject]@{
-            Path      = $Path
-            Exists    = $true
-            SizeMB    = [math]::Round($sum / 1MB, 1)
-            FileCount = $cnt
-            Truncated = $true
-            Status    = "PARTIAL: $($_.Exception.Message)"
-        }
-    }
-    finally {
-        $sw.Stop()
-    }
-}
-
-if (-not $Quiet) {
-    Write-Host '[PC-TUNE] Running read-only 7-domain diagnostic...' -ForegroundColor Cyan
-}
-
-# ── D1: Hardware & Power ─────────────────────────────────────────────
-$cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
-$os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
-$cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
-$gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object {
-        [PSCustomObject]@{
-            Name          = $_.Name
-            DriverVersion = $_.DriverVersion
-            Status        = $_.Status
+        [pscustomobject]@{
+            Name            = [string]$_.Name
+            AdapterType     = [string]$_.AdapterType
+            Guid            = $guid
+            SpeedMbps       = if ($_.Speed -and $_.Speed -lt [double]::MaxValue) { [math]::Round($_.Speed / 1e6, 0) } else { 0 }
+            TcpAckFrequency = $nagleAck
+            TCPNoDelay      = $nagleNoDelay
         }
     })
 
-$totalRamGB = if ($os) { [math]::Round($os.TotalVisibleMemorySize / 1MB, 2) } else { 0 }
-$freeRamGB = if ($os) { [math]::Round($os.FreePhysicalMemory / 1MB, 2) } else { 0 }
-$usedRamGB = [math]::Round($totalRamGB - $freeRamGB, 2)
-$ramUsedPct = if ($totalRamGB -gt 0) { [math]::Round(($usedRamGB / $totalRamGB) * 100, 1) } else { 0 }
+$wifiInfo = [ordered]@{ Present = $false; State = 'N/A'; Radio = 'N/A'; Signal = 'N/A'; Channel = 'N/A' }
+$primaryType = if ($profileObj.NetworkBaseline -and $profileObj.NetworkBaseline.PrimaryType) {
+    [string]$profileObj.NetworkBaseline.PrimaryType
+} else { 'Auto' }
 
-$pagefileSettings = @(Get-CimInstance Win32_PageFileSetting -ErrorAction SilentlyContinue | ForEach-Object {
-        [PSCustomObject]@{
-            Name        = $_.Name
-            InitialMB   = $_.InitialSize
-            MaximumMB   = $_.MaximumSize
-        }
-    })
-
-$powerInfo = Get-PowerSchemeInfo
-$agentOptScheme = $powerInfo.Schemes | Where-Object { $_.Name -ieq 'Agent Optimized' } | Select-Object -First 1
-$throttleStopProc = Get-Process -Name 'ThrottleStop' -ErrorAction SilentlyContinue
-
-$d1 = [PSCustomObject]@{
-    Manufacturer         = if ($cs) { $cs.Manufacturer } else { 'UNKNOWN' }
-    Model                = if ($cs) { $cs.Model } else { 'UNKNOWN' }
-    OsCaption            = if ($os) { $os.Caption } else { 'UNKNOWN' }
-    OsBuild              = if ($os) { $os.BuildNumber } else { 'UNKNOWN' }
-    CpuName              = if ($cpu) { $cpu.Name.Trim() } else { 'UNKNOWN' }
-    CpuCores             = if ($cpu) { $cpu.NumberOfCores } else { 0 }
-    CpuLogical           = if ($cpu) { $cpu.NumberOfLogicalProcessors } else { 0 }
-    CpuLoadPct           = if ($cpu) { $cpu.LoadPercentage } else { $null }
-    CpuCurrentMHz        = if ($cpu) { $cpu.CurrentClockSpeed } else { $null }
-    CpuMaxMHz            = if ($cpu) { $cpu.MaxClockSpeed } else { $null }
-    RamTotalGB           = $totalRamGB
-    RamUsedGB            = $usedRamGB
-    RamFreeGB            = $freeRamGB
-    RamUsedPct           = $ramUsedPct
-    PagefileAutoManaged  = if ($cs) { [bool]$cs.AutomaticManagedPagefile } else { $null }
-    PagefileSettings     = $pagefileSettings
-    ActivePowerScheme    = $powerInfo.ActiveName
-    ActivePowerGuid      = $powerInfo.ActiveGuid
-    AvailableSchemes     = $powerInfo.Schemes
-    ThrottleStopRunning  = [bool]$throttleStopProc
-    Gpus                 = $gpus
-}
-
-if ($null -ne $agentOptScheme -and -not $agentOptScheme.Active) {
-    Add-Finding -Id 'D1-PWR-01' -Domain 'D1_HardwarePower' -Severity 'P1_HIGH' `
-        -Title "활성 전원 스킴이 'Agent Optimized'에서 '$($powerInfo.ActiveName)'로 변경됨" `
-        -Evidence "활성: $($powerInfo.ActiveName) ($($powerInfo.ActiveGuid)); 대기 중: Agent Optimized ($($agentOptScheme.Guid))" `
-        -RecommendedAction "유휴 발열·팬 소음을 줄이려면 'Agent Optimized' 전원 스킴을 재활성화하세요 (ThrottleStop 비침범)." `
-        -ActionId 'POWER_RESTORE_AGENT_OPTIMIZED' `
-        -RollbackMethod "powercfg /setactive $($powerInfo.ActiveGuid)" `
-        -RequiresAdmin $false
-}
-else {
-    Add-Finding -Id 'D1-PWR-OK' -Domain 'D1_HardwarePower' -Severity 'OK' `
-        -Title "전원 스킴 상태 정상 ($($powerInfo.ActiveName))" `
-        -Evidence "활성 GUID: $($powerInfo.ActiveGuid)" `
-        -RecommendedAction '추가 조치 없음'
-}
-
-if ($throttleStopProc) {
-    Add-Finding -Id 'D1-TS-INFO' -Domain 'D1_HardwarePower' -Severity 'INFO' `
-        -Title 'ThrottleStop 실행 중 (보호 대상 유지)' `
-        -Evidence '언더볼팅/PROCHOT 설정 보존 원칙에 따라 일절 변경하지 않음' `
-        -RecommendedAction '비침범 유지'
-}
-
-# ── D2: Network & Latency ────────────────────────────────────────────
-$activeAdapters = @()
-try {
-    $activeAdapters = @(Get-CimInstance Win32_NetworkAdapter -Filter 'NetConnectionStatus=2' -ErrorAction SilentlyContinue | ForEach-Object {
-            $spd = if ($_.Speed -and [double]$_.Speed -gt 0 -and [double]$_.Speed -lt 1e15) {
-                "$([math]::Round([double]$_.Speed / 1e9, 2)) Gbps"
-            }
-            else {
-                'UNKNOWN'
-            }
-            [PSCustomObject]@{
-                Name        = if ($_.NetConnectionID) { $_.NetConnectionID } else { $_.Name }
-                Description = $_.Name
-                LinkSpeed   = $spd
-            }
-        })
-}
-catch {
-    $activeAdapters = @()
-}
-
-$wifiInfo = [PSCustomObject]@{
-    Present     = $false
-    State       = 'NOT_FOUND'
-    RadioStatus = 'UNKNOWN'
-    Ssid        = $null
-    SignalPct   = $null
-    RadioType   = $null
-    Channel     = $null
-}
-$wlanRaw = & netsh wlan show interfaces 2>$null
-if ($wlanRaw -and ($wlanRaw -join "`n") -notmatch 'There is no wireless interface') {
-    $wifiInfo.Present = $true
-    foreach ($line in $wlanRaw) {
-        if ($line -match '^\s*State\s*:\s*(.+)$') { $wifiInfo.State = $Matches[1].Trim() }
-        elseif ($line -match '^\s*Radio status\s*:\s*(.+)$') { $wifiInfo.RadioStatus = $Matches[1].Trim() }
-        elseif ($line -match '^\s*SSID\s*:\s*(.+)$') {
-            $rawSsid = $Matches[1].Trim()
-            $wifiInfo.Ssid = if ($Sanitize) { '<SSID>' } else { $rawSsid }
-        }
-        elseif ($line -match '^\s*Signal\s*:\s*(\d+)%') { $wifiInfo.SignalPct = [int]$Matches[1] }
-        elseif ($line -match '^\s*Radio type\s*:\s*(.+)$') { $wifiInfo.RadioType = $Matches[1].Trim() }
-        elseif ($line -match '^\s*Channel\s*:\s*(\d+)') { $wifiInfo.Channel = [int]$Matches[1] }
-    }
-}
-
-# Ping 1.1.1.1 (3 probes, 1500ms timeout)
-$pingSamples = @()
-$pingLoss = 0
-$pinger = $null
-try {
-    $pinger = New-Object System.Net.NetworkInformation.Ping
-    for ($i = 0; $i -lt 3; $i++) {
-        $reply = $pinger.Send('1.1.1.1', 1500)
-        if ($reply.Status -eq 'Success') {
-            $pingSamples += [double]$reply.RoundtripTime
-        }
-        else {
-            $pingLoss++
+if ($netshExe -and $primaryType -in 'Auto', 'WiFi') {
+    $wlanRes = Invoke-WithTimeout -TimeoutSec $ProbeTimeoutSec -ScriptBlock {
+        param($exe)
+        & $exe wlan show interfaces 2>&1
+    } -ArgumentList @($netshExe)
+    if ($wlanRes.Status -eq 'OK' -and $wlanRes.Result) {
+        $wt = ($wlanRes.Result | ForEach-Object { [string]$_ }) -join "`n"
+        if ($wt -notmatch 'no wireless interface|무선 인터페이스가 없습니다') {
+            $wifiInfo.Present = $true
+            # Bilingual English + Korean labels
+            if ($wt -match '(?m)^\s*(?:State|상태)\s*:\s*(.+)$') { $wifiInfo.State = $Matches[1].Trim() }
+            if ($wt -match '(?m)^\s*(?:Radio type|라디오 유형)\s*:\s*(.+)$') { $wifiInfo.Radio = $Matches[1].Trim() }
+            if ($wt -match '(?m)^\s*(?:Signal|신호)\s*:\s*(.+)$') { $wifiInfo.Signal = $Matches[1].Trim() }
+            if ($wt -match '(?m)^\s*(?:Channel|채널)\s*:\s*(.+)$') { $wifiInfo.Channel = $Matches[1].Trim() }
         }
     }
 }
-catch {
-    $pingLoss = 3
-}
-finally {
-    if ($null -ne $pinger) { $pinger.Dispose() }
-}
 
-$avgRttMs = $null
-$jitterMs = $null
-if ($pingSamples.Count -gt 0) {
-    $avgRttMs = [math]::Round(($pingSamples | Measure-Object -Average).Average, 1)
-    if ($pingSamples.Count -gt 1) {
-        $diffs = @()
-        for ($i = 1; $i -lt $pingSamples.Count; $i++) {
-            $diffs += [math]::Abs($pingSamples[$i] - $pingSamples[$i - 1])
-        }
-        $jitterMs = [math]::Round(($diffs | Measure-Object -Average).Average, 1)
+# Ping & DNS (bounded timeout)
+$pingStats = [ordered]@{ Target = '1.1.1.1'; AvgMs = $null; JitterMs = $null; LossPct = 100; DnsMs = $null }
+$netProbe = Invoke-WithTimeout -TimeoutSec $ProbeTimeoutSec -ScriptBlock {
+    $rtts = New-Object 'System.Collections.Generic.List[double]'
+    $sent = 4
+    $p = New-Object System.Net.NetworkInformation.Ping
+    for ($i = 0; $i -lt $sent; $i++) {
+        try {
+            $rep = $p.Send('1.1.1.1', 1200)
+            if ($rep.Status -eq 'Success') { $rtts.Add([double]$rep.RoundtripTime) }
+        } catch {}
     }
-    else {
-        $jitterMs = 0.0
-    }
-}
-$lossPct = [math]::Round(($pingLoss / 3.0) * 100, 1)
-
-$dnsMs = $null
-try {
     $dnsSw = [System.Diagnostics.Stopwatch]::StartNew()
-    $null = [System.Net.Dns]::GetHostAddresses('www.msftconnecttest.com')
+    try { [void][System.Net.Dns]::GetHostAddresses('www.microsoft.com') } catch {}
     $dnsSw.Stop()
-    $dnsMs = [math]::Round($dnsSw.Elapsed.TotalMilliseconds, 1)
+    [pscustomobject]@{
+        Sent  = $sent
+        Rtts  = $rtts.ToArray()
+        DnsMs = [math]::Round($dnsSw.Elapsed.TotalMilliseconds, 1)
+    }
 }
-catch {
-    $dnsMs = $null
+if ($netProbe.Status -eq 'OK' -and $netProbe.Result) {
+    $nr = $netProbe.Result
+    $rtts = @($nr.Rtts)
+    $pingStats.DnsMs = $nr.DnsMs
+    $pingStats.LossPct = [math]::Round((($nr.Sent - $rtts.Count) / $nr.Sent) * 100, 0)
+    if ($rtts.Count -gt 0) {
+        $avg = ($rtts | Measure-Object -Average).Average
+        $min = ($rtts | Measure-Object -Minimum).Minimum
+        $max = ($rtts | Measure-Object -Maximum).Maximum
+        $pingStats.AvgMs = [math]::Round($avg, 1)
+        $pingStats.JitterMs = [math]::Round($max - $min, 1)
+    }
 }
 
-$netThrottleIdx = $null
-try {
-    $mmPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'
-    if (Test-Path -LiteralPath $mmPath) {
-        $prop = Get-ItemProperty -LiteralPath $mmPath -Name 'NetworkThrottlingIndex' -ErrorAction SilentlyContinue
-        if ($null -ne $prop) {
-            $netThrottleIdx = ('0x{0:x8}' -f ([uint32]($prop.NetworkThrottlingIndex -band 0xFFFFFFFFL)))
+# NetworkThrottlingIndex ($null means Windows default = 10 = THROTTLING ACTIVE!)
+$mmKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'
+$ntiHex = $null
+$sysResp = $null
+if (Test-Path -LiteralPath $mmKey) {
+    $mmProp = Get-ItemProperty -LiteralPath $mmKey -Name 'NetworkThrottlingIndex', 'SystemResponsiveness' -ErrorAction SilentlyContinue
+    if ($mmProp) {
+        if ($mmProp.PSObject.Properties['NetworkThrottlingIndex'] -and $null -ne $mmProp.NetworkThrottlingIndex) {
+            $ntiHex = ('0x{0:x8}' -f ([uint32]$mmProp.NetworkThrottlingIndex))
+        }
+        if ($mmProp.PSObject.Properties['SystemResponsiveness'] -and $null -ne $mmProp.SystemResponsiveness) {
+            $sysResp = [int]$mmProp.SystemResponsiveness
         }
     }
 }
-catch {
-    $netThrottleIdx = $null
-}
 
-$d2 = [PSCustomObject]@{
-    ActiveAdapters         = $activeAdapters
-    Wifi                   = $wifiInfo
-    PingTarget             = '1.1.1.1'
-    PingAvgMs              = $avgRttMs
-    PingJitterMs           = $jitterMs
-    PingPacketLossPct      = $lossPct
-    DnsLookupMs            = $dnsMs
-    NetworkThrottlingIndex = $netThrottleIdx
-}
-
-if ($lossPct -ge 50) {
-    Add-Finding -Id 'D2-NET-01' -Domain 'D2_NetworkLatency' -Severity 'P1_HIGH' `
-        -Title '네트워크 패킷 손실 높음' `
-        -Evidence "1.1.1.1 3회 프로브 손실률 ${lossPct}%, 평균 RTT: $avgRttMs ms" `
-        -RecommendedAction '케이블/공유기/VPN 상태를 확인하세요.'
-}
-elseif ($null -ne $netThrottleIdx -and $netThrottleIdx -ne '0xffffffff') {
-    Add-Finding -Id 'D2-NET-02' -Domain 'D2_NetworkLatency' -Severity 'P2_MEDIUM' `
-        -Title "NetworkThrottlingIndex 기본 제한 활성 ($netThrottleIdx)" `
-        -Evidence "현재값: $netThrottleIdx (비활성 권장값: 0xffffffff), 평균 RTT: $avgRttMs ms, DNS: $dnsMs ms" `
-        -RecommendedAction '네트워크 멀티미디어 대역폭 제한 해제를 검토하세요 (관리자 권한 필요).' `
+# Always evaluate NetworkThrottlingIndex independently of packet loss! (Fixes B2)
+$ntiDisabled = ($null -ne $ntiHex -and $ntiHex -ieq '0xffffffff')
+if (-not $ntiDisabled) {
+    $ntiEv = if ($null -eq $ntiHex) { 'NetworkThrottlingIndex=NOT_SET (Windows default=10 packets/ms throttling)' } else { "NetworkThrottlingIndex=$ntiHex" }
+    Add-Finding -Domain 'D2' -Id 'D2-NET-02' -Severity 'P2_MEDIUM' `
+        -Title '네트워크 스로틀링 활성화됨' `
+        -Evidence $ntiEv `
         -ActionId 'NET_DISABLE_THROTTLING' `
-        -RollbackMethod "NetworkThrottlingIndex를 이전 값($netThrottleIdx)으로 복원" `
-        -RequiresAdmin $true
-}
-else {
-    Add-Finding -Id 'D2-NET-OK' -Domain 'D2_NetworkLatency' -Severity 'OK' `
-        -Title '네트워크 지연/스로틀링 상태 양호' `
-        -Evidence "활성 어댑터 $($activeAdapters.Count)개, Ping ${avgRttMs}ms (손실 ${lossPct}%), DNS ${dnsMs}ms, NetworkThrottlingIndex=$netThrottleIdx" `
-        -RecommendedAction '추가 조치 없음'
+        -Recommendation '0xffffffff로 해제 검토(관리자 권한·사전 .reg 백업)'
 }
 
-if ($wifiInfo.Present -and $wifiInfo.State -eq 'disconnected') {
-    Add-Finding -Id 'D2-WIFI-INFO' -Domain 'D2_NetworkLatency' -Severity 'INFO' `
-        -Title 'Wi-Fi 어댑터 미연결 (유선/터널 사용 중)' `
-        -Evidence "Wi-Fi 상태: $($wifiInfo.State), 라디오: $($wifiInfo.RadioStatus)" `
-        -RecommendedAction '유선 사용 시 정상입니다. 필요 없으면 라디오를 끌 수 있습니다.'
+if ($pingStats.LossPct -ge 50) {
+    Add-Finding -Domain 'D2' -Id 'D2-NET-LOSS' -Severity 'P1_HIGH' `
+        -Title '네트워크 패킷 손실 높음' `
+        -Evidence "Target=1.1.1.1, Loss=$($pingStats.LossPct)%, DNS=$($pingStats.DnsMs) ms" `
+        -Recommendation '랜선/공유기/방화벽/인터넷 연결 점검'
 }
 
-# ── D3: Browser & AI Runtime Memory (Zero Cookie/Profile Touch) ─────
+# Profile NIC Nagle check
+$nb = $profileObj.NetworkBaseline
+if ($nb -and -not [string]::IsNullOrWhiteSpace($nb.NicNamePattern)) {
+    $matchedNic = $activeNics | Where-Object { $_.Name -like "*$($nb.NicNamePattern)*" } | Select-Object -First 1
+    if ($matchedNic) {
+        $nagleMiss = @()
+        if ($null -ne $nb.ExpectTcpAckFrequency -and $matchedNic.TcpAckFrequency -ne [int]$nb.ExpectTcpAckFrequency) {
+            $nagleMiss += "TcpAckFrequency=$($matchedNic.TcpAckFrequency) != $($nb.ExpectTcpAckFrequency)"
+        }
+        if ($null -ne $nb.ExpectTcpNoDelay -and $matchedNic.TCPNoDelay -ne [int]$nb.ExpectTcpNoDelay) {
+            $nagleMiss += "TCPNoDelay=$($matchedNic.TCPNoDelay) != $($nb.ExpectTcpNoDelay)"
+        }
+        if ($nagleMiss.Count -gt 0) {
+            Add-Finding -Domain 'D2' -Id 'D2-NIC-NAGLE' -Severity 'P2_MEDIUM' `
+                -Title 'NIC 저지연(Nagle) 설정 이탈' `
+                -Evidence "$($matchedNic.Name): $($nagleMiss -join '; ')" `
+                -ActionId 'NIC_SET_LOW_LATENCY' `
+                -Target $matchedNic.Guid `
+                -Recommendation '프로파일 기준 저지연 값 복원 검토(관리자 필요)'
+        }
+    }
+}
+
+if ($ntiDisabled -and $pingStats.LossPct -lt 50) {
+    Add-Finding -Domain 'D2' -Id 'D2-NET-OK' -Severity 'OK' `
+        -Title '네트워크 지연/스로틀링 양호' `
+        -Evidence "NTI=$ntiHex, SysResp=$sysResp, PingAvg=$($pingStats.AvgMs)ms, Jitter=$($pingStats.JitterMs)ms, Loss=$($pingStats.LossPct)%, DNS=$($pingStats.DnsMs)ms"
+}
+
+$d2 = [ordered]@{
+    PrimaryType            = $primaryType
+    ActiveAdapters         = $activeNics
+    Wifi                   = $wifiInfo
+    Ping                   = $pingStats
+    NetworkThrottlingIndex = if ($null -eq $ntiHex) { 'NOT_SET(default=10)' } else { $ntiHex }
+    SystemResponsiveness   = $sysResp
+}
+
+# ==============================================================================
+# D3: Browser & AI/Dev Runtime Memory (zero cookie/profile access)
+# ==============================================================================
+$browserNames = @('chrome', 'msedge', 'firefox', 'brave', 'whale')
+$aiDevNames   = @('python', 'python3', 'node', 'claude', 'codex', 'Antigravity', 'ChatGPT', 'ollama', 'pwsh', 'powershell', 'Code')
+
 $procs = @(Get-Process -ErrorAction SilentlyContinue)
-$groupedProcs = @($procs | Group-Object ProcessName | ForEach-Object {
-        $memSum = ($_.Group | Measure-Object WorkingSet64 -Sum).Sum
-        [PSCustomObject]@{
-            Name  = $_.Name
-            Count = $_.Count
-            MemMB = [math]::Round($memSum / 1MB, 1)
-        }
-    } | Sort-Object MemMB -Descending)
-
-$top12 = @($groupedProcs | Select-Object -First 12)
-
-$browserNames = @('chrome', 'msedge', 'firefox', 'brave')
-$browserBreakdown = @($groupedProcs | Where-Object { $browserNames -contains $_.Name.ToLower() })
-$browserTotalMB = [math]::Round((($browserBreakdown | Measure-Object MemMB -Sum).Sum), 1)
-
-$chromeBgPolicy = 'NOT_SET'
-try {
-    $cp = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Google\Chrome' -Name 'BackgroundModeEnabled' -ErrorAction SilentlyContinue
-    if ($null -ne $cp) { $chromeBgPolicy = [string]$cp.BackgroundModeEnabled }
-}
-catch {}
-
-$edgeBgPolicy = 'NOT_SET'
-try {
-    $ep = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Microsoft\Edge' -Name 'BackgroundModeEnabled' -ErrorAction SilentlyContinue
-    if ($null -ne $ep) { $edgeBgPolicy = [string]$ep.BackgroundModeEnabled }
-}
-catch {}
-
-$aiNames = @('python', 'pythonw', 'claude', 'node', 'llama-server', 'ollama', 'antigravity', 'chatgpt', 'conhost', 'code')
-$aiBreakdown = @($groupedProcs | Where-Object { $aiNames -contains $_.Name.ToLower() })
-$aiTotalMB = [math]::Round((($aiBreakdown | Measure-Object MemMB -Sum).Sum), 1)
-
-$d3 = [PSCustomObject]@{
-    Top12Processes          = $top12
-    BrowserBreakdown        = $browserBreakdown
-    BrowserTotalMB          = $browserTotalMB
-    ChromeBgModePolicy      = $chromeBgPolicy
-    EdgeBgModePolicy        = $edgeBgPolicy
-    AiDevRuntimeBreakdown   = $aiBreakdown
-    AiDevRuntimeTotalMB     = $aiTotalMB
-    TotalProcesses          = $procs.Count
-}
-
-if ($ramUsedPct -ge 90) {
-    $topStr = (($top12 | Select-Object -First 5 | ForEach-Object { "$($_.Name)($($_.Count)개, $($_.MemMB)MB)" }) -join ', ')
-    Add-Finding -Id 'D3-MEM-01' -Domain 'D3_BrowserAndAiMemory' -Severity 'P0_CRITICAL' `
-        -Title "RAM 사용률 위험 (${ramUsedPct}%)" `
-        -Evidence "사용: ${usedRamGB}/${totalRamGB} GB | 상위: $topStr" `
-        -RecommendedAction '유휴 python/claude/node/chrome 프로세스 및 미사용 브라우저 탭을 정리하세요 (브라우저 쿠키·프로필 무접촉).'
-}
-elseif ($ramUsedPct -ge 75) {
-    $topStr = (($top12 | Select-Object -First 5 | ForEach-Object { "$($_.Name)($($_.Count)개, $($_.MemMB)MB)" }) -join ', ')
-    Add-Finding -Id 'D3-MEM-02' -Domain 'D3_BrowserAndAiMemory' -Severity 'P1_HIGH' `
-        -Title "RAM 사용률 높음 (${ramUsedPct}%)" `
-        -Evidence "사용: ${usedRamGB}/${totalRamGB} GB | AI/개발 런타임: ${aiTotalMB}MB, 브라우저: ${browserTotalMB}MB | 상위: $topStr" `
-        -RecommendedAction '장시간 실행 중인 에이전트/python/conhost 프로세스 수와 브라우저 탭을 점검하세요 (자동 종료 없음).'
-}
-else {
-    Add-Finding -Id 'D3-MEM-OK' -Domain 'D3_BrowserAndAiMemory' -Severity 'OK' `
-        -Title "RAM 여유 양호 (${ramUsedPct}%)" `
-        -Evidence "사용: ${usedRamGB}/${totalRamGB} GB | AI/개발: ${aiTotalMB}MB, 브라우저: ${browserTotalMB}MB" `
-        -RecommendedAction '추가 조치 없음'
-}
-
-# ── D4: Input / Mouse / Stutter / DPC ────────────────────────────────
-$mouseProps = Get-ItemProperty -LiteralPath 'HKCU:\Control Panel\Mouse' -ErrorAction SilentlyContinue
-$mouseSpeed = if ($mouseProps) { [string]$mouseProps.MouseSpeed } else { 'UNKNOWN' }
-$mouseTh1 = if ($mouseProps) { [string]$mouseProps.MouseThreshold1 } else { 'UNKNOWN' }
-$mouseTh2 = if ($mouseProps) { [string]$mouseProps.MouseThreshold2 } else { 'UNKNOWN' }
-$mouseSens = if ($mouseProps) { [string]$mouseProps.MouseSensitivity } else { 'UNKNOWN' }
-
-$dpcAvg = $null
-$intAvg = $null
-if ($DeepScan) {
-    try {
-        $samples = (Get-Counter '\Processor(_Total)\% DPC Time', '\Processor(_Total)\% Interrupt Time' -SampleInterval 1 -MaxSamples 2 -ErrorAction Stop).CounterSamples
-        $dpcGroup = $samples | Where-Object { $_.Path -like '*dpc*' }
-        $intGroup = $samples | Where-Object { $_.Path -like '*interrupt*' }
-        if ($dpcGroup) { $dpcAvg = [math]::Round(($dpcGroup | Measure-Object CookedValue -Average).Average, 2) }
-        if ($intGroup) { $intAvg = [math]::Round(($intGroup | Measure-Object CookedValue -Average).Average, 2) }
+$grouped = $procs | Group-Object -Property ProcessName | ForEach-Object {
+    $sumMb = [math]::Round((($_.Group | Measure-Object -Property WorkingSet64 -Sum).Sum) / 1MB, 1)
+    [pscustomobject]@{
+        Name  = $_.Name
+        Count = $_.Count
+        RamMb = $sumMb
     }
-    catch {
-        $dpcAvg = $null
-        $intAvg = $null
-    }
-}
-else {
-    try {
-        $perf = Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction Stop
-        if ($null -ne $perf) {
-            $dpcAvg = [math]::Round([double]$perf.PercentDPCTime, 2)
-            $intAvg = [math]::Round([double]$perf.PercentInterruptTime, 2)
+} | Sort-Object -Property RamMb -Descending
+
+$browserRamMb = [math]::Round((($grouped | Where-Object { $browserNames -contains $_.Name.ToLowerInvariant() } | Measure-Object -Property RamMb -Sum).Sum), 1)
+$aiDevRamMb   = [math]::Round((($grouped | Where-Object { $aiDevNames -contains $_.Name } | Measure-Object -Property RamMb -Sum).Sum), 1)
+$top12        = @($grouped | Select-Object -First 12)
+
+# Check Chrome/Edge BackgroundModeEnabled policies (read-only)
+$bgPolicies = [ordered]@{}
+foreach ($pair in @(
+    @{ Name = 'Chrome'; Path = 'HKCU:\Software\Policies\Google\Chrome' },
+    @{ Name = 'Edge';   Path = 'HKCU:\Software\Policies\Microsoft\Edge' }
+)) {
+    $val = 'NOT_SET'
+    if (Test-Path -LiteralPath $pair.Path) {
+        $prop = Get-ItemProperty -LiteralPath $pair.Path -Name 'BackgroundModeEnabled' -ErrorAction SilentlyContinue
+        if ($prop -and $prop.PSObject.Properties['BackgroundModeEnabled']) {
+            $val = [string]$prop.BackgroundModeEnabled
         }
     }
-    catch {
-        $dpcAvg = $null
-        $intAvg = $null
+    $bgPolicies[$pair.Name] = $val
+}
+
+if ($ramPct -ge 90) {
+    Add-Finding -Domain 'D3' -Id 'D3-MEM-01' -Severity 'P0_CRITICAL' `
+        -Title '물리 메모리 임계 포화' `
+        -Evidence "RAM $usedRamGb/$totalRamGb GB ($ramPct%), Commit $commitPct%, AI/Dev=${aiDevRamMb}MB, Browser=${browserRamMb}MB" `
+        -Recommendation '미사용 AI/개발 프로세스·브라우저 탭 정리 필요'
+} elseif ($ramPct -ge 75) {
+    Add-Finding -Domain 'D3' -Id 'D3-MEM-02' -Severity 'P1_HIGH' `
+        -Title '물리 메모리 사용률 높음' `
+        -Evidence "RAM $usedRamGb/$totalRamGb GB ($ramPct%), Commit $commitPct%, AI/Dev=${aiDevRamMb}MB, Browser=${browserRamMb}MB" `
+        -Recommendation '장기 실행 런타임(python/node/claude/브라우저) 정리 검토'
+} else {
+    Add-Finding -Domain 'D3' -Id 'D3-MEM-OK' -Severity 'OK' `
+        -Title '메모리 여유 양호' `
+        -Evidence "RAM $usedRamGb/$totalRamGb GB ($ramPct%), Commit $commitPct%, AI/Dev=${aiDevRamMb}MB, Browser=${browserRamMb}MB"
+}
+
+$d3 = [ordered]@{
+    BrowserRamMb           = $browserRamMb
+    AiDevRamMb             = $aiDevRamMb
+    BackgroundModePolicies = $bgPolicies
+    TopProcesses           = $top12
+}
+
+# ==============================================================================
+# D4: Input, Mouse Acceleration & DPC/Interrupt
+# ==============================================================================
+$mouseKey = 'HKCU:\Control Panel\Mouse'
+$mSpeed = $null; $mT1 = $null; $mT2 = $null
+if (Test-Path -LiteralPath $mouseKey) {
+    $mp = Get-ItemProperty -LiteralPath $mouseKey -Name 'MouseSpeed', 'MouseThreshold1', 'MouseThreshold2' -ErrorAction SilentlyContinue
+    if ($mp) {
+        if ($mp.PSObject.Properties['MouseSpeed']) { $mSpeed = [string]$mp.MouseSpeed }
+        if ($mp.PSObject.Properties['MouseThreshold1']) { $mT1 = [string]$mp.MouseThreshold1 }
+        if ($mp.PSObject.Properties['MouseThreshold2']) { $mT2 = [string]$mp.MouseThreshold2 }
     }
 }
 
-$dwm = Get-Process -Name 'dwm' -ErrorAction SilentlyContinue | Select-Object -First 1
-$exp = Get-Process -Name 'explorer' -ErrorAction SilentlyContinue | Select-Object -First 1
-
-$usbSuspendAC = 'UNKNOWN'
-$usbSuspendDC = 'UNKNOWN'
-try {
-    if ($powerInfo.ActiveGuid) {
-        $usbOut = (& powercfg /query $powerInfo.ActiveGuid 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 2>$null) -join "`n"
-        if ($usbOut -match 'AC Power Setting Index:\s*(0x[0-9a-fA-F]+)') { $usbSuspendAC = $Matches[1] }
-        elseif ($usbOut -match 'AC 전원 설정 인덱스:\s*(0x[0-9a-fA-F]+)') { $usbSuspendAC = $Matches[1] }
-        if ($usbOut -match 'DC Power Setting Index:\s*(0x[0-9a-fA-F]+)') { $usbSuspendDC = $Matches[1] }
-        elseif ($usbOut -match 'DC 전원 설정 인덱스:\s*(0x[0-9a-fA-F]+)') { $usbSuspendDC = $Matches[1] }
+$dpcPct = $null; $intPct = $null
+$dpcProbe = Invoke-WithTimeout -TimeoutSec $ProbeTimeoutSec -ScriptBlock {
+    $p = Get-CimInstance -ClassName Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($p) {
+        [pscustomobject]@{ Dpc = [int]$p.PercentDPCTime; Int = [int]$p.PercentInterruptTime }
     }
 }
-catch {}
-
-$d4 = [PSCustomObject]@{
-    MouseSpeed         = $mouseSpeed
-    MouseThreshold1    = $mouseTh1
-    MouseThreshold2    = $mouseTh2
-    MouseSensitivity   = $mouseSens
-    DpcTimePct         = $dpcAvg
-    InterruptTimePct   = $intAvg
-    DwmMemMB           = if ($dwm) { [math]::Round($dwm.WorkingSet64 / 1MB, 1) } else { $null }
-    DwmHandles         = if ($dwm) { $dwm.HandleCount } else { $null }
-    ExplorerMemMB      = if ($exp) { [math]::Round($exp.WorkingSet64 / 1MB, 1) } else { $null }
-    ExplorerHandles    = if ($exp) { $exp.HandleCount } else { $null }
-    UsbSelectiveSuspAC = $usbSuspendAC
-    UsbSelectiveSuspDC = $usbSuspendDC
+if ($dpcProbe.Status -eq 'OK' -and $dpcProbe.Result) {
+    $dpcItem = @($dpcProbe.Result) | Select-Object -First 1
+    if ($dpcItem -and $null -ne $dpcItem.PSObject.Properties['Dpc']) {
+        $dpcPct = [int]$dpcItem.Dpc
+        $intPct = [int]$dpcItem.Int
+    }
 }
+# Do NOT call Win32_PerfFormattedData_PerfOS_Processor outside Invoke-WithTimeout (can stall indefinitely).
 
-if ($mouseSpeed -ne '0' -and $mouseSpeed -ne 'UNKNOWN') {
-    Add-Finding -Id 'D4-MOUSE-01' -Domain 'D4_InputMouseStutter' -Severity 'P2_MEDIUM' `
-        -Title '마우스 포인터 정확도 향상(가속) 켜짐' `
-        -Evidence "MouseSpeed=$mouseSpeed, Threshold1=$mouseTh1, Threshold2=$mouseTh2, Sensitivity=$mouseSens" `
-        -RecommendedAction '일관된 포인터 응답성을 원하면 마우스 가속을 끄세요 (100% 가역).' `
+if ($mSpeed -and $mSpeed -ne '0') {
+    Add-Finding -Domain 'D4' -Id 'D4-MOUSE-01' -Severity 'P2_MEDIUM' `
+        -Title '마우스 가속(포인터 정확도 향상) 켜짐' `
+        -Evidence "MouseSpeed=$mSpeed, Threshold1=$mT1, Threshold2=$mT2" `
         -ActionId 'MOUSE_DISABLE_ACCELERATION' `
-        -RollbackMethod "HKCU:\Control Panel\Mouse 값을 ${mouseSpeed}/${mouseTh1}/${mouseTh2}로 복원" `
-        -RequiresAdmin $false
+        -Recommendation '정밀 포인터 제어 시 0/0/0으로 해제 검토'
+}
+if ($null -ne $dpcPct -and ($dpcPct -ge 5 -or $intPct -ge 5)) {
+    Add-Finding -Domain 'D4' -Id 'D4-DPC-01' -Severity 'P1_HIGH' `
+        -Title 'DPC/Interrupt 지연 높음' `
+        -Evidence "DPC=$dpcPct%, Interrupt=$intPct%" `
+        -Recommendation '네트워크/오디오/GPU 드라이버 지연 원인 점검(드라이버 삭제 금지)'
+} elseif (-not ($mSpeed -and $mSpeed -ne '0')) {
+    Add-Finding -Domain 'D4' -Id 'D4-DPC-OK' -Severity 'OK' `
+        -Title '입력·DPC 상태 양호' `
+        -Evidence "DPC=$dpcPct%, Interrupt=$intPct%, MouseSpeed=$mSpeed ($mT1/$mT2)"
 }
 
-if ($null -ne $dpcAvg -and $null -ne $intAvg) {
-    if ($dpcAvg -gt 5 -or $intAvg -gt 5) {
-        Add-Finding -Id 'D4-DPC-01' -Domain 'D4_InputMouseStutter' -Severity 'P1_HIGH' `
-            -Title '높은 DPC/Interrupt 지연 감지' `
-            -Evidence "DPC=${dpcAvg}%, Interrupt=${intAvg}%" `
-            -RecommendedAction '네트워크/오디오/GPU 드라이버 지연 원인을 점검하세요.'
-    }
-    elseif ($intAvg -gt 2) {
-        Add-Finding -Id 'D4-DPC-02' -Domain 'D4_InputMouseStutter' -Severity 'P2_MEDIUM' `
-            -Title 'Interrupt 시간 약간 높음 (모니터링 권장)' `
-            -Evidence "DPC=${dpcAvg}%, Interrupt=${intAvg}% (부하 높을 때 상승 가능)" `
-            -RecommendedAction '유휴 상태에서 재측정해 드라이버 문제인지 확인하세요.'
-    }
-    else {
-        Add-Finding -Id 'D4-DPC-OK' -Domain 'D4_InputMouseStutter' -Severity 'OK' `
-            -Title 'DPC/Interrupt 지연 정상 범위' `
-            -Evidence "DPC=${dpcAvg}%, Interrupt=${intAvg}%" `
-            -RecommendedAction '추가 조치 없음'
-    }
-}
-else {
-    Add-Finding -Id 'D4-DPC-INFO' -Domain 'D4_InputMouseStutter' -Severity 'INFO' `
-        -Title 'DPC/Interrupt 카운터 조회 불가 (UNKNOWN)' `
-        -Evidence '성능 카운터 접근 제한 또는 일시 오류' `
-        -RecommendedAction '필요 시 관리자 터미널에서 재측정하세요.'
+$d4 = [ordered]@{
+    MouseSpeed      = $mSpeed
+    MouseThreshold1 = $mT1
+    MouseThreshold2 = $mT2
+    DpcTimePct      = $dpcPct
+    InterruptPct    = $intPct
 }
 
-# ── D5: Startup & Scheduled Tasks ────────────────────────────────────
-$bankingPatterns = @('CrossEXService', 'AhnLab Safe Transaction', 'TouchEn', 'nProtect', 'INISAFE', 'VeraPort', 'VestCert')
-$vendorPatterns = @('Toolkit', 'Logi', 'Razer', 'Dragon', 'SteelSeries')
-$userAppPatterns = @('KakaoTalk', 'Discord', 'Slack', 'Telegram', 'Notion', 'Spotify')
+# ==============================================================================
+# D5: Startup Programs & Recursive Scheduled Tasks
+# ==============================================================================
+$startupEntries = New-Object 'System.Collections.Generic.List[object]'
+$bankingPattern = 'AhnLab|CrossEX|INISAFE|TouchEn|Veraport|KeySharp|nProtect|Wizvera|ASTx|MagicLine|delfino|IPinside'
 
-function Classify-StartupItem {
-    param([string]$Name)
-    $prot = Test-PcTuneTargetProtected -Name $Name -Category ''
-    if ($prot.Protected) { return 'PROTECTED' }
-    foreach ($p in $bankingPatterns) {
-        if ($Name -like "*$p*") { return 'HIGH_OVERHEAD_BANKING' }
-    }
-    if ($Name -like 'GoogleChromeAutoLaunch*' -or $Name -like 'MicrosoftEdgeAutoLaunch*') {
-        return 'BROWSER_AUTOLAUNCH'
-    }
-    foreach ($p in $vendorPatterns) {
-        if ($Name -like "*$p*") { return 'VENDOR_UTILITY' }
-    }
-    foreach ($p in $userAppPatterns) {
-        if ($Name -like "*$p*") { return 'USER_APP' }
-    }
-    return 'OTHER'
-}
-
-$startupEntries = @()
-$runHives = @(
-    @{ Scope = 'HKCU'; Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' },
-    @{ Scope = 'HKLM'; Path = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run' },
+foreach ($regSrc in @(
+    @{ Scope = 'HKCU_Run';  Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' },
+    @{ Scope = 'HKLM_Run';  Path = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run' },
     @{ Scope = 'HKLM_WOW64'; Path = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run' }
-)
-foreach ($hive in $runHives) {
-    if (Test-Path -LiteralPath $hive.Path) {
-        $item = Get-ItemProperty -LiteralPath $hive.Path -ErrorAction SilentlyContinue
-        if ($null -ne $item) {
+)) {
+    if (Test-Path -LiteralPath $regSrc.Path) {
+        $item = Get-ItemProperty -LiteralPath $regSrc.Path -ErrorAction SilentlyContinue
+        if ($item) {
             foreach ($prop in $item.PSObject.Properties) {
-                if ($prop.Name -like 'PS*') { continue }
-                $cls = Classify-StartupItem -Name $prop.Name
-                $startupEntries += [PSCustomObject]@{
-                    Scope          = $hive.Scope
-                    Name           = $prop.Name
-                    Classification = $cls
-                    Command        = Maybe-Sanitize ([string]$prop.Value)
+                if ($prop.Name -in 'PSPath', 'PSParentPath', 'PSChildName', 'PSDrive', 'PSProvider') { continue }
+                $val = [string]$prop.Value
+                $isBanking = ($prop.Name -match $bankingPattern -or $val -match $bankingPattern)
+                $isChromeAuto = ($prop.Name -match 'GoogleChromeAutoLaunch')
+                $prot = Test-PcTuneTargetProtected -Name $prop.Name -Profile $profileObj
+                $startupEntries.Add([pscustomobject]@{
+                    Scope     = $regSrc.Scope
+                    Name      = $prop.Name
+                    Command   = $val
+                    Protected = $prot.Protected
+                    Category  = if ($isBanking) { 'HIGH_OVERHEAD_BANKING' } elseif ($isChromeAuto) { 'CHROME_AUTOLAUNCH' } else { 'STANDARD' }
+                })
+
+                if ($prot.Protected) { continue }
+                if ($isBanking) {
+                    $act = if ($regSrc.Scope -eq 'HKCU_Run') { 'STARTUP_DISABLE_ITEM' } else { 'NONE' }
+                    $rec = if ($regSrc.Scope -eq 'HKCU_Run') {
+                        "비활성화 검토(-ActionIds STARTUP_DISABLE_ITEM -TargetName $($prop.Name))"
+                    } else {
+                        "HKLM 항목은 관리자 수동 검토 필요(자동 조치 미지원)"
+                    }
+                    Add-Finding -Domain 'D5' -Id "D5-STR-$($regSrc.Scope)-$($prop.Name)" -Severity 'P1_HIGH' `
+                        -Title "금융 보안 상주 시작프로그램 ($($regSrc.Scope))" `
+                        -Evidence "$($prop.Name)" `
+                        -ActionId $act -Target $prop.Name -Recommendation $rec
+                } elseif ($isChromeAuto -and $regSrc.Scope -eq 'HKCU_Run') {
+                    Add-Finding -Domain 'D5' -Id 'D5-STR-CHROME' -Severity 'P2_MEDIUM' `
+                        -Title 'Chrome 자동 시작 등록됨' `
+                        -Evidence "$($prop.Name)" `
+                        -ActionId 'STARTUP_DISABLE_CHROME_AUTOLAUNCH' -Target $prop.Name `
+                        -Recommendation '부팅 직후 메모리 절약을 위해 해제 검토'
                 }
             }
         }
     }
 }
 
-$startupFolder = [Environment]::GetFolderPath('Startup')
-if ($startupFolder -and (Test-Path -LiteralPath $startupFolder)) {
-    Get-ChildItem -LiteralPath $startupFolder -File -ErrorAction SilentlyContinue | ForEach-Object {
-        $cls = Classify-StartupItem -Name $_.BaseName
-        $startupEntries += [PSCustomObject]@{
-            Scope          = 'StartupFolder'
-            Name           = $_.Name
-            Classification = $cls
-            Command        = Maybe-Sanitize $_.FullName
+foreach ($dirSrc in @(
+    @{ Scope = 'StartupUser';   Path = [Environment]::GetFolderPath('Startup') },
+    @{ Scope = 'StartupCommon'; Path = [Environment]::GetFolderPath('CommonStartup') }
+)) {
+    if ($dirSrc.Path -and (Test-Path -LiteralPath $dirSrc.Path)) {
+        foreach ($f in Get-ChildItem -LiteralPath $dirSrc.Path -File -ErrorAction SilentlyContinue) {
+            if ($f.Name -ieq 'desktop.ini') { continue }
+            $prot = Test-PcTuneTargetProtected -Name $f.BaseName -Profile $profileObj
+            $startupEntries.Add([pscustomobject]@{
+                Scope     = $dirSrc.Scope
+                Name      = $f.Name
+                Command   = $f.FullName
+                Protected = $prot.Protected
+                Category  = 'STARTUP_FOLDER'
+            })
         }
     }
 }
 
-$nonMsTasks = @()
+# Recursive Schedule.Service enumeration (fixes B7-2: root-only blind spot)
+$nonMsTaskCount = 0
+$taskList = New-Object 'System.Collections.Generic.List[object]'
 try {
-    $stateMap = @{ 0 = 'Unknown'; 1 = 'Disabled'; 2 = 'Queued'; 3 = 'Ready'; 4 = 'Running' }
-    $schedSvc = New-Object -ComObject 'Schedule.Service'
-    $schedSvc.Connect()
-    $rootTasks = $schedSvc.GetFolder('\').GetTasks(0)
-    foreach ($rt in $rootTasks) {
-        if ($rt.Enabled) {
-            $stCode = [int]$rt.State
-            $stText = if ($stateMap.ContainsKey($stCode)) { $stateMap[$stCode] } else { [string]$stCode }
-            $nonMsTasks += [PSCustomObject]@{
-                TaskName = $rt.Name
-                TaskPath = '\'
-                State    = $stText
+    $sched = New-Object -ComObject 'Schedule.Service'
+    $sched.Connect()
+    $stack = New-Object 'System.Collections.Generic.Stack[object]'
+    $stack.Push($sched.GetFolder('\'))
+    while ($stack.Count -gt 0 -and $taskList.Count -lt 200) {
+        $folder = $stack.Pop()
+        $folderPath = [string]$folder.Path
+        if ($folderPath -notlike '\Microsoft*') {
+            foreach ($t in @($folder.GetTasks(0))) {
+                $nonMsTaskCount++
+                $taskList.Add([pscustomobject]@{
+                    Path    = ("$folderPath\$($t.Name)" -replace '\\\\', '\')
+                    Enabled = [bool]$t.Enabled
+                    State   = [int]$t.State
+                })
+            }
+        }
+        foreach ($sub in @($folder.GetFolders(0))) {
+            if ($sub.Path -notlike '\Microsoft*') {
+                $stack.Push($sub)
             }
         }
     }
-}
-catch {
-    $nonMsTasks = @()
+} catch {}
+
+$d5 = [ordered]@{
+    StartupEntries  = $startupEntries.ToArray()
+    NonMsTaskCount  = $nonMsTaskCount
+    NonMsTasks      = @($taskList | Select-Object -First 30)
 }
 
-$d5 = [PSCustomObject]@{
-    StartupEntries              = $startupEntries
-    NonMicrosoftEnabledTaskCnt  = $nonMsTasks.Count
-    NonMicrosoftTaskSample      = @($nonMsTasks | Select-Object -First 15 | ForEach-Object {
-            [PSCustomObject]@{
-                TaskName = $_.TaskName
-                TaskPath = $_.TaskPath
-                State    = [string]$_.State
-            }
-        })
-}
-
-foreach ($entry in $startupEntries) {
-    if ($entry.Classification -eq 'HIGH_OVERHEAD_BANKING') {
-        $canAutoDisable = ($entry.Scope -eq 'HKCU')
-        Add-Finding -Id "D5-STR-$($entry.Scope)-$($entry.Name -replace '[^a-zA-Z0-9]', '')" `
-            -Domain 'D5_StartupAndTasks' -Severity 'P1_HIGH' `
-            -Title "뱅킹/보안 상주 시작프로그램 감지: $($entry.Name) ($($entry.Scope))" `
-            -Evidence "분류: HIGH_OVERHEAD_BANKING | 위치: $($entry.Scope)" `
-            -RecommendedAction $(if ($canAutoDisable) { "금융 업무 외 상시 실행이 불필요하면 비활성화를 검토하세요 (HKCU, 100% 가역)." } else { "HKLM 항목이므로 관리자 권한 수동 검토가 필요합니다." }) `
-            -ActionId $(if ($canAutoDisable) { 'STARTUP_DISABLE_ITEM' } else { 'NONE' }) `
-            -RollbackMethod $(if ($canAutoDisable) { "백업된 .reg / snapshot.json으로 HKCU Run '$($entry.Name)' 복원" } else { 'N/A' }) `
-            -RequiresAdmin (-not $canAutoDisable)
-    }
-    elseif ($entry.Classification -eq 'BROWSER_AUTOLAUNCH' -and $entry.Scope -eq 'HKCU' -and $entry.Name -like 'GoogleChromeAutoLaunch*') {
-        Add-Finding -Id 'D5-STR-CHROME' -Domain 'D5_StartupAndTasks' -Severity 'P2_MEDIUM' `
-            -Title "Chrome 자동 시작 등록됨 ($($entry.Name))" `
-            -Evidence '부팅 시 Chrome 백그라운드 기동으로 초기 RAM/CPU 사용 증가' `
-            -RecommendedAction '자동 실행이 불필요하면 HKCU Run 항목만 제거하세요 (쿠키·북마크·프로필 무접촉).' `
-            -ActionId 'STARTUP_DISABLE_CHROME_AUTOLAUNCH' `
-            -RollbackMethod "백업된 .reg / snapshot.json으로 '$($entry.Name)' 복원" `
-            -RequiresAdmin $false
-    }
-}
-
-# ── D6: Storage & Caches (Fast DriveInfo + Timeout-Guarded PhysicalDisk) ─
+# ==============================================================================
+# D6: Storage, TRIM, PhysicalDisk/SMART & Forbidden Cross-BIOS Artifacts
+# ==============================================================================
 $drives = @()
-foreach ($d in [System.IO.DriveInfo]::GetDrives()) {
+foreach ($di in [System.IO.DriveInfo]::GetDrives()) {
+    $ready = $false
+    $totalGb = 0; $freeGb = 0; $usedPct = 0
     try {
-        if ($d.IsReady) {
-            $totGB = [math]::Round($d.TotalSize / 1GB, 1)
-            $freeGB = [math]::Round($d.TotalFreeSpace / 1GB, 1)
-            $freePct = if ($totGB -gt 0) { [math]::Round(($freeGB / $totGB) * 100, 1) } else { 0.0 }
-            $drives += [PSCustomObject]@{
-                Name      = $d.Name.TrimEnd('\')
-                DriveType = [string]$d.DriveType
-                Format    = $d.DriveFormat
-                TotalGB   = $totGB
-                FreeGB    = $freeGB
-                FreePct   = $freePct
-                IsReady   = $true
-            }
+        $ready = $di.IsReady
+        if ($ready) {
+            $totalGb = [math]::Round($di.TotalSize / 1GB, 2)
+            $freeGb  = [math]::Round($di.AvailableFreeSpace / 1GB, 2)
+            if ($totalGb -gt 0) { $usedPct = [math]::Round((($totalGb - $freeGb) / $totalGb) * 100, 1) }
         }
-        else {
-            $drives += [PSCustomObject]@{
-                Name      = $d.Name.TrimEnd('\')
-                DriveType = [string]$d.DriveType
-                Format    = 'NOT_READY'
-                TotalGB   = 0.0
-                FreeGB    = 0.0
-                FreePct   = 0.0
-                IsReady   = $false
-            }
-        }
+    } catch {}
+    $drives += [pscustomobject]@{
+        Name    = $di.Name
+        Type    = [string]$di.DriveType
+        Ready   = $ready
+        TotalGB = $totalGb
+        FreeGB  = $freeGb
+        UsedPct = $usedPct
     }
-    catch {
-        $drives += [PSCustomObject]@{
-            Name      = $d.Name.TrimEnd('\')
-            DriveType = 'UNKNOWN'
-            Format    = "ERROR: $($_.Exception.Message)"
-            TotalGB   = 0.0
-            FreeGB    = 0.0
-            FreePct   = 0.0
-            IsReady   = $false
-        }
+    if ($di.DriveType -in 'Fixed', 'Removable' -and $ready -and $totalGb -le 0) {
+        Add-Finding -Domain 'D6' -Id "D6-DRV-ANOM-$($di.Name.TrimEnd(':\'))" -Severity 'P1_HIGH' `
+            -Title "드라이브 용량 이상 보고 ($($di.Name))" `
+            -Evidence "Ready=$ready, TotalGB=$totalGb" `
+            -Recommendation '케이블/포트 연결 상태 및 디스크 오류 점검'
+    } elseif ($di.DriveType -eq 'Fixed' -and $ready -and $totalGb -gt 0 -and $freeGb -lt 15) {
+        Add-Finding -Domain 'D6' -Id "D6-DRV-LOW-$($di.Name.TrimEnd(':\'))" -Severity 'P1_HIGH' `
+            -Title "디스크 여유 공간 부족 ($($di.Name))" `
+            -Evidence "Free=$freeGb GB / Total=$totalGb GB ($usedPct% used)" `
+            -Recommendation '임시 파일/캐시 정리 검토(개인 파일 무접촉)'
     }
 }
 
-$physicalDisks = @()
-$physDiskStatus = 'UNKNOWN'
-if ($DeepScan) {
-    $physDiskRes = Invoke-WithTimeout -TimeoutSeconds $ProbeTimeoutSec -FallbackValue @() -ScriptBlock {
-        @(Get-PhysicalDisk -ErrorAction Stop | Select-Object FriendlyName, MediaType, HealthStatus, OperationalStatus)
-    }
-    if ($physDiskRes.TimedOut) {
-        $physDiskStatus = 'TIMEOUT'
-    }
-    elseif ($physDiskRes.Error) {
-        $physDiskStatus = "ERROR: $($physDiskRes.Error)"
-    }
-    else {
-        $physDiskStatus = 'OK_DEEP'
-        $physicalDisks = @($physDiskRes.Value | ForEach-Object {
-                [PSCustomObject]@{
-                    FriendlyName      = $_.FriendlyName
-                    MediaType         = [string]$_.MediaType
-                    HealthStatus      = [string]$_.HealthStatus
-                    OperationalStatus = [string]$_.OperationalStatus
-                }
-            })
-    }
-}
-else {
-    try {
-        $cimDisks = @(Get-CimInstance Win32_DiskDrive -ErrorAction Stop | Select-Object Model, MediaType, InterfaceType, Status)
-        $physDiskStatus = 'OK_CIM_FAST'
-        $physicalDisks = @($cimDisks | ForEach-Object {
-                [PSCustomObject]@{
-                    FriendlyName      = $_.Model
-                    MediaType         = if ($_.MediaType) { [string]$_.MediaType } else { [string]$_.InterfaceType }
-                    HealthStatus      = if ($_.Status -eq 'OK') { 'Healthy' } else { [string]$_.Status }
-                    OperationalStatus = [string]$_.Status
-                }
-            })
-    }
-    catch {
-        $physDiskStatus = "ERROR: $($_.Exception.Message)"
-    }
-}
-
+# TRIM check: DisableDeleteNotify = 0 means TRIM is ENABLED!
 $trimStatus = 'UNKNOWN'
-try {
-    $trimOut = (& fsutil behavior query DisableDeleteNotify 2>$null) -join ' '
-    if ($trimOut -match '=\s*(\d)') {
-        $trimStatus = if ($Matches[1] -eq '0') { 'ENABLED (0)' } else { "DISABLED ($($Matches[1]))" }
-    }
-    elseif ($trimOut) {
-        $trimStatus = $trimOut.Trim()
+if ($fsutilExe) {
+    $trimRes = Invoke-WithTimeout -TimeoutSec $ProbeTimeoutSec -ScriptBlock {
+        param($exe)
+        & $exe behavior query DisableDeleteNotify 2>&1
+    } -ArgumentList @($fsutilExe)
+    if ($trimRes.Status -eq 'OK' -and $trimRes.Result) {
+        $trimText = ($trimRes.Result | ForEach-Object { [string]$_ }) -join ' | '
+        if ($trimText -match 'NTFS\s+DisableDeleteNotify\s*=\s*0') {
+            $trimStatus = 'ENABLED'
+        } elseif ($trimText -match 'NTFS\s+DisableDeleteNotify\s*=\s*1') {
+            $trimStatus = 'DISABLED'
+            Add-Finding -Domain 'D6' -Id 'D6-TRIM-OFF' -Severity 'P1_HIGH' `
+                -Title 'SSD TRIM 비활성화됨' `
+                -Evidence $trimText `
+                -Recommendation 'fsutil behavior set DisableDeleteNotify NTFS 0 검토(관리자 수동)'
+        } else {
+            $trimStatus = $trimText
+        }
     }
 }
-catch {}
 
-$cacheTimeout = if ($DeepScan) { 4 } else { 2 }
-$cacheCandidates = @(
-    (Get-DirectorySizeQuick -Path $env:TEMP -TimeoutSeconds $cacheTimeout -Recursive:$DeepScan),
-    (Get-DirectorySizeQuick -Path 'C:\Windows\Temp' -TimeoutSeconds $cacheTimeout -Recursive:$DeepScan),
-    (Get-DirectorySizeQuick -Path 'C:\Windows\SoftwareDistribution\Download' -TimeoutSeconds $cacheTimeout -Recursive:$DeepScan)
-)
+# PhysicalDisk & reliability counters (timeout-guarded)
+$physDisks = @()
+$pdProbe = Invoke-WithTimeout -TimeoutSec $ProbeTimeoutSec -ScriptBlock {
+    $disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue)
+    foreach ($d in $disks) {
+        $temp = $null; $wear = $null; $rdErr = $null; $wrErr = $null
+        try {
+            $rel = $d | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
+            if ($rel) {
+                $temp  = $rel.Temperature
+                $wear  = $rel.Wear
+                $rdErr = $rel.ReadErrorsTotal
+                $wrErr = $rel.WriteErrorsTotal
+            }
+        } catch {}
+        [pscustomobject]@{
+            DeviceId     = [string]$d.DeviceId
+            FriendlyName = [string]$d.FriendlyName
+            MediaType    = [string]$d.MediaType
+            HealthStatus = [string]$d.HealthStatus
+            SizeGB       = [math]::Round($d.Size / 1GB, 1)
+            TempC        = $temp
+            WearPct      = $wear
+            ReadErrors   = $rdErr
+            WriteErrors  = $wrErr
+        }
+    }
+}
+$pdQueryStatus = $pdProbe.Status
+if ($pdProbe.Status -eq 'OK' -and $pdProbe.Result) {
+    $physDisks = @($pdProbe.Result)
+    $badDisks = @($physDisks | Where-Object { $_.HealthStatus -ne 'Healthy' })
+    if ($badDisks.Count -gt 0) {
+        Add-Finding -Domain 'D6' -Id 'D6-DISK-BAD' -Severity 'P0_CRITICAL' `
+            -Title '물리 디스크 건강 이상' `
+            -Evidence (($badDisks | ForEach-Object { "$($_.FriendlyName)=$($_.HealthStatus)" }) -join '; ') `
+            -Recommendation '즉시 데이터 백업 후 SMART 정밀 진단'
+    } else {
+        Add-Finding -Domain 'D6' -Id 'D6-DISK-OK' -Severity 'OK' `
+            -Title '물리 디스크 상태 정상' `
+            -Evidence "$($physDisks.Count)개 디스크 모두 Healthy, TRIM=$trimStatus"
+    }
+} elseif ($pdProbe.TimedOut) {
+    Add-Finding -Domain 'D6' -Id 'D6-DISK-TO' -Severity 'P2_MEDIUM' `
+        -Title '물리 디스크 조회 타임아웃' `
+        -Evidence "Get-PhysicalDisk timed out after ${ProbeTimeoutSec}s" `
+        -Recommendation '응답 지연 외장/SATA 드라이브 점검'
+}
+
+# Cross-hardware forbidden artifact scan (e.g., MSI notebook BIOS on ASRock desktop!)
+$forbiddenHits = New-Object 'System.Collections.Generic.List[object]'
+if ($profileObj.ForbiddenArtifacts) {
+    foreach ($fa in @($profileObj.ForbiddenArtifacts)) {
+        foreach ($drv in $drives) {
+            if (-not $drv.Ready) { continue }
+            foreach ($relPath in @($fa.RelativePaths)) {
+                $full = Join-Path $drv.Name $relPath
+                if (Test-Path -LiteralPath $full -ErrorAction SilentlyContinue) {
+                    $forbiddenHits.Add([pscustomobject]@{ Path = $full; FileName = $fa.FileName; Reason = $fa.Reason })
+                    Add-Finding -Domain 'D6' -Id "D6-FORBID-$($fa.FileName)" -Severity 'P0_CRITICAL' `
+                        -Title "교차 하드웨어 위험 파일 감지: $($fa.FileName)" `
+                        -Evidence "$full — $($fa.Reason)" `
+                        -Recommendation '절대 이 기기에서 실행/플래싱 금지'
+                }
+            }
+        }
+    }
+}
+
+# Top-level TEMP size check (fast, non-recursive to avoid stalls)
+$tempMb = 0
+if ($env:TEMP -and (Test-Path -LiteralPath $env:TEMP)) {
+    try {
+        $bytes = (Get-ChildItem -LiteralPath $env:TEMP -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+        if ($bytes) { $tempMb = [math]::Round($bytes / 1MB, 1) }
+    } catch {}
+}
+
+$d6 = [ordered]@{
+    Drives            = $drives
+    TrimStatus        = $trimStatus
+    PhysicalDiskQuery = $pdQueryStatus
+    PhysicalDisks     = $physDisks
+    ForbiddenHits     = $forbiddenHits.ToArray()
+    TempTopLevelMb    = $tempMb
+}
+
+# ==============================================================================
+# D7: Safety, Restore Policy & Protected Services
+# ==============================================================================
+$backup = Get-PcTuneBackupReadiness -Profile $profileObj
+$defenderSvc = $backup.ProtectedServices | Where-Object { $_.Name -ieq 'WinDefend' } | Select-Object -First 1
+$wuSvc       = $backup.ProtectedServices | Where-Object { $_.Name -ieq 'wuauserv' } | Select-Object -First 1
+
+if ($backup.DisableSRPolicy -eq '1') {
+    Add-Finding -Domain 'D7' -Id 'D7-SR-INFO' -Severity 'INFO' `
+        -Title '시스템 복원 정책으로 비활성화(DisableSR=1)' `
+        -Evidence "DisableSR=1, BackupTask=$($backup.BackupTaskStatus) — 액션별 .reg/JSON/rollback.ps1 폴백 적용"
+} elseif ($backup.RestorePointsStatus -eq 'NONE_FOUND') {
+    Add-Finding -Domain 'D7' -Id 'D7-SR-EMPTY' -Severity 'INFO' `
+        -Title '생성된 시스템 복원 지점 없음 (0건)' `
+        -Evidence "DisableSR=$($backup.DisableSRPolicy), Admin=$isAdmin — 변경 전 RESTORE_POINT_CREATE 및 스냅샷 권장"
+}
+
+if ($defenderSvc -and $defenderSvc.Status -ne 'Running') {
+    Add-Finding -Domain 'D7' -Id 'D7-DEF-WARN' -Severity 'P1_HIGH' `
+        -Title 'Windows Defender 미실행 상태 감지' `
+        -Evidence "WinDefend=$($defenderSvc.Status)/$($defenderSvc.StartType)" `
+        -Recommendation '보안 상태 수동 점검(도구가 자동 변경하지 않음)'
+}
+if ($wuSvc -and $wuSvc.StartType -eq 'Disabled') {
+    Add-Finding -Domain 'D7' -Id 'D7-WU-DISABLED' -Severity 'P1_HIGH' `
+        -Title 'Windows Update 서비스 비활성화됨 (보호 대상, 수동 검토)' `
+        -Evidence "wuauserv=$($wuSvc.Status)/$($wuSvc.StartType)" `
+        -Recommendation '도구는 wuauserv를 절대 자동 변경하지 않음 — 의도된 설정인지 사람이 확인'
+}
+if ($defenderSvc -and $defenderSvc.Status -eq 'Running' -and (-not $wuSvc -or $wuSvc.StartType -ne 'Disabled')) {
+    Add-Finding -Domain 'D7' -Id 'D7-SAFE-OK' -Severity 'OK' `
+        -Title '핵심 보호 서비스 정상' `
+        -Evidence "WinDefend=$($defenderSvc.Status)/$($defenderSvc.StartType), wuauserv=$($wuSvc.Status)/$($wuSvc.StartType), Admin=$isAdmin"
+}
+
+$d7 = [ordered]@{
+    IsAdmin                = $backup.IsAdmin
+    DisableSRPolicy        = $backup.DisableSRPolicy
+    RestorePointCount      = $backup.RestorePointCount
+    RestorePointsStatus    = $backup.RestorePointsStatus
+    CanCreateRestorePoint  = $backup.CanCreateRestorePoint
+    BackupTaskStatus       = $backup.BackupTaskStatus
+    OsPolicyNote           = [string]$profileObj.RestorePolicy.OsPolicyNote
+    SnapshotFallbackActive = $backup.SnapshotFallbackActive
+    ProtectedServices      = $backup.ProtectedServices
+}
+
+# ==============================================================================
+# D8: GPU Telemetry, HAGS & BIOS Drift (read-only)
+# ==============================================================================
+$gpuList = @($gpus | ForEach-Object {
+    [pscustomobject]@{
+        Name          = [string]$_.Name
+        DriverVersion = [string]$_.DriverVersion
+        Status        = [string]$_.Status
+    }
+})
+$nvidiaTel = $null
+if ($nvsmiExe) {
+    $nvRes = Invoke-WithTimeout -TimeoutSec $ProbeTimeoutSec -ScriptBlock {
+        param($exe)
+        & $exe --query-gpu=name,driver_version,temperature.gpu,memory.used,memory.total,power.draw,clocks.gr,clocks.mem --format=csv,noheader 2>$null
+    } -ArgumentList @($nvsmiExe)
+    if ($nvRes.Status -eq 'OK' -and $nvRes.Result) {
+        $nvidiaTel = ($nvRes.Result | Select-Object -First 1).ToString().Trim()
+        $parts = $nvidiaTel -split ',\s*'
+        if ($parts.Count -ge 3) {
+            $gpuTemp = 0
+            if ([int]::TryParse($parts[2], [ref]$gpuTemp)) {
+                if ($gpuTemp -ge 85) {
+                    Add-Finding -Domain 'D8' -Id 'D8-GPU-HOT' -Severity 'P1_HIGH' `
+                        -Title 'GPU 온도 높음' `
+                        -Evidence "$nvidiaTel" `
+                        -Recommendation '케이스 통풍/팬 커브/쿨러 점검'
+                } else {
+                    Add-Finding -Domain 'D8' -Id 'D8-GPU-OK' -Severity 'OK' `
+                        -Title 'GPU 텔레메트리 정상' `
+                        -Evidence "$nvidiaTel"
+                }
+            }
+        }
+    }
+}
+
+$hagsVal = 'NOT_SET'
+$gdPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'
+if (Test-Path -LiteralPath $gdPath) {
+    $gdProp = Get-ItemProperty -LiteralPath $gdPath -Name 'HwSchMode' -ErrorAction SilentlyContinue
+    if ($gdProp -and $gdProp.PSObject.Properties['HwSchMode']) {
+        $hagsVal = [string]$gdProp.HwSchMode
+    }
+}
+
+$expBios = if ($profileObj.BiosBaseline) { [string]$profileObj.BiosBaseline.ExpectedVersion } else { '' }
+$biosDrift = $false
+if ($expBios -and $d1.BiosVersion -and $d1.BiosVersion -ine $expBios) {
+    $biosDrift = $true
+    Add-Finding -Domain 'D8' -Id 'D8-BIOS-DRIFT' -Severity 'INFO' `
+        -Title 'BIOS 버전 기준선 변경 감지' `
+        -Evidence "Current=$($d1.BiosVersion) != Expected=$expBios" `
+        -Recommendation 'BIOS 업데이트 후 저장된 UEFI 프로필(.bin)은 호환 불가 — 수동 확인'
+}
+
+$d8 = [ordered]@{
+    VideoControllers = $gpuList
+    NvidiaTelemetry  = $nvidiaTel
+    HagsHwSchMode    = $hagsVal
+    ExpectedBios     = $expBios
+    BiosVersionDrift = $biosDrift
+}
+
+# ==============================================================================
+# D9: OS Integrity (-DeepScan optional) & Profile Health Scripts
+# ==============================================================================
+$dismHealth = 'SKIPPED (use -DeepScan)'
+$sfcVerify  = 'SKIPPED (use -DeepScan)'
+if ($DeepScan) {
+    if ($dismExe -and $isAdmin) {
+        $dr = Invoke-WithTimeout -TimeoutSec 25 -ScriptBlock {
+            param($exe)
+            & $exe /Online /Cleanup-Image /CheckHealth 2>&1
+        } -ArgumentList @($dismExe)
+        $dismHealth = if ($dr.Status -eq 'OK') {
+            (($dr.Result | ForEach-Object { [string]$_ }) -join ' ') -replace '\s+', ' '
+        } else { $dr.Status }
+    } elseif (-not $isAdmin) {
+        $dismHealth = 'REQUIRES_ADMIN'
+    }
+    if ($sfcExe -and $isAdmin) {
+        $sfcVerify = 'AVAILABLE_MANUAL (run sfc /verifyonly if needed)'
+    } else {
+        $sfcVerify = 'REQUIRES_ADMIN'
+    }
+}
+
+$d9 = [ordered]@{
+    DismCheckHealth = $dismHealth
+    SfcVerifyOnly   = $sfcVerify
+    ExpectedScripts = @($profileObj.ExpectedHealthScripts)
+}
+
+$swTotal.Stop()
+$durationSec = [math]::Round($swTotal.Elapsed.TotalSeconds, 2)
+
+# Summary counts
+$p0Count   = @($findings | Where-Object { $_.Severity -eq 'P0_CRITICAL' }).Count
+$p1Count   = @($findings | Where-Object { $_.Severity -eq 'P1_HIGH' }).Count
+$p2Count   = @($findings | Where-Object { $_.Severity -eq 'P2_MEDIUM' }).Count
+$infoCount = @($findings | Where-Object { $_.Severity -eq 'INFO' }).Count
+$okCount   = @($findings | Where-Object { $_.Severity -eq 'OK' }).Count
+
+$reportObj = [ordered]@{
+    Meta = [ordered]@{
+        SchemaVersion = '2.0'
+        GeneratedAt   = $nowIso
+        Mode          = 'READ_ONLY'
+        Sanitized     = [bool]$Sanitize
+        DurationSec   = $durationSec
+        ProfileId     = $profileObj.ProfileId
+        ProfileName   = $profileObj.DisplayName
+        MatchReason   = $profileObj.MatchReason
+        Summary       = [ordered]@{
+            P0   = $p0Count
+            P1   = $p1Count
+            P2   = $p2Count
+            INFO = $infoCount
+            OK   = $okCount
+        }
+    }
+    Domains = [ordered]@{
+        D1_HardwarePower       = $d1
+        D2_NetworkLatency      = $d2
+        D3_BrowserAndAiMemory  = $d3
+        D4_InputMouseStutter   = $d4
+        D5_StartupAndTasks     = $d5
+        D6_StorageAndCaches    = $d6
+        D7_SafetyReadiness     = $d7
+        D8_GpuThermalOcSafety  = $d8
+        D9_OsIntegrityAndDrift = $d9
+    }
+    Findings = $findings.ToArray()
+    Denylist = $denylist
+}
+
+# Sanitize the in-memory object BEFORE serialization AND before returning! (Fixes B6)
 if ($Sanitize) {
-    foreach ($cc in $cacheCandidates) {
-        $cc.Path = Protect-SanitizedText -Text $cc.Path
-    }
+    $reportObj = Protect-SanitizedObject -InputObject $reportObj
 }
 
-$aiHealthScriptPath = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'notebook\01_Disk_Optimization\scripts\Test-AiEnvHealth.ps1'
-$aiHealthExists = Test-Path -LiteralPath $aiHealthScriptPath
-
-$d6 = [PSCustomObject]@{
-    Drives              = $drives
-    PhysicalDiskStatus  = $physDiskStatus
-    PhysicalDisks       = $physicalDisks
-    TrimStatus          = $trimStatus
-    CacheEstimates      = $cacheCandidates
-    AiEnvHealthScript   = if ($aiHealthExists) { 'notebook/01_Disk_Optimization/scripts/Test-AiEnvHealth.ps1' } else { $null }
-}
-
-foreach ($drv in $drives) {
-    if ($drv.DriveType -eq 'Fixed' -and $drv.IsReady -and $drv.TotalGB -le 0) {
-        Add-Finding -Id "D6-DRV-ANOM-$($drv.Name -replace ':', '')" -Domain 'D6_StorageAndCaches' -Severity 'P1_HIGH' `
-            -Title "드라이브 용량 비정상 (0 GB 보고): $($drv.Name)" `
-            -Evidence "형식: $($drv.Format), 총용량: $($drv.TotalGB)GB (외장 HDD I/O 오류 또는 연결 불량 가능)" `
-            -RecommendedAction '중요 데이터 백업 대상으로 사용하지 말고 연결/SMART 상태를 점검하세요.'
-    }
-    elseif ($drv.DriveType -eq 'Fixed' -and $drv.IsReady -and $drv.FreePct -lt 15) {
-        Add-Finding -Id "D6-DRV-LOW-$($drv.Name -replace ':', '')" -Domain 'D6_StorageAndCaches' -Severity 'P1_HIGH' `
-            -Title "드라이브 여유 공간 부족: $($drv.Name) ($($drv.FreePct)%)" `
-            -Evidence "여유: $($drv.FreeGB) GB / 전체: $($drv.TotalGB) GB" `
-            -RecommendedAction '대용량 캐시 및 임시 파일 정리 후보를 확인하세요 (개인 파일 무접촉).'
-    }
-}
-
-if ($physDiskStatus -eq 'TIMEOUT') {
-    Add-Finding -Id 'D6-DISK-TO' -Domain 'D6_StorageAndCaches' -Severity 'INFO' `
-        -Title "Get-PhysicalDisk 조회 시간 초과 (${ProbeTimeoutSec}s)" `
-        -Evidence '응답이 느린 외장 HDD가 있을 수 있으나 타임아웃 가드로 진단 지연을 방지함' `
-        -RecommendedAction '느린 외장 디스크 분리 또는 별도 SMART 점검 권장'
-}
-elseif ($physDisks.Count -gt 0) {
-    $unhealthy = @($physDisks | Where-Object { $_.HealthStatus -ne 'Healthy' })
-    if ($unhealthy.Count -gt 0) {
-        Add-Finding -Id 'D6-DISK-BAD' -Domain 'D6_StorageAndCaches' -Severity 'P0_CRITICAL' `
-            -Title '물리 디스크 건강 이상 감지' `
-            -Evidence (($unhealthy | ForEach-Object { "$($_.FriendlyName): $($_.HealthStatus)" }) -join ', ') `
-            -RecommendedAction '즉시 데이터 백업 후 디스크 교체를 검토하세요.'
-    }
-    else {
-        Add-Finding -Id 'D6-DISK-OK' -Domain 'D6_StorageAndCaches' -Severity 'OK' `
-            -Title "물리 디스크 상태 Healthy ($($physDisks.Count)개), TRIM $trimStatus" `
-            -Evidence (($drives | ForEach-Object { "$($_.Name) $($_.FreeGB)/$($_.TotalGB)GB ($($_.FreePct)%)" }) -join ' | ') `
-            -RecommendedAction '추가 조치 없음'
-    }
-}
-
-# ── D7: Safety Readiness ─────────────────────────────────────────────
-$d7 = Get-PcTuneBackupReadiness -ProbeTimeoutSec $ProbeTimeoutSec
-
-if ($d7.DisableSRPolicy -eq 1) {
-    Add-Finding -Id 'D7-SR-INFO' -Domain 'D7_SafetyReadiness' -Severity 'INFO' `
-        -Title '시스템 복원 지점 그룹 정책으로 비활성화됨 (DisableSR=1)' `
-        -Evidence "LTSC 환경 정상 동작. 대체 보호: Windows-Daily-SystemImage-Backup ($($d7.SystemImageBackupTask.State)) + 액션별 .reg/JSON 스냅샷·rollback.ps1" `
-        -RecommendedAction '복원 지점 대신 Invoke-PcTuneAction의 자동 백업 스냅샷을 사용합니다.'
-}
-
-$defSvc = $d7.ProtectedServices | Where-Object { $_.Name -eq 'WinDefend' } | Select-Object -First 1
-$wuSvc = $d7.ProtectedServices | Where-Object { $_.Name -eq 'wuauserv' } | Select-Object -First 1
-Add-Finding -Id 'D7-SAFE-OK' -Domain 'D7_SafetyReadiness' -Severity 'OK' `
-    -Title '보호 서비스(Defender·Windows Update) 무접촉 확인' `
-    -Evidence "WinDefend=$($defSvc.Status)/$($defSvc.StartType), wuauserv=$($wuSvc.Status)/$($wuSvc.StartType), Admin=$($d7.IsAdmin)" `
-    -RecommendedAction '변경 금지 목록 영구 유지'
-
-# ── Sort findings & summarize ────────────────────────────────────────
-$sevOrder = @{
-    'P0_CRITICAL' = 0
-    'P1_HIGH'     = 1
-    'P2_MEDIUM'   = 2
-    'INFO'        = 3
-    'OK'          = 4
-}
-$sortedFindings = @($findings | Sort-Object @{ Expression = { $sevOrder[$_.Severity] } }, Id)
-
-$summaryCounts = [PSCustomObject]@{
-    P0_CRITICAL = @($sortedFindings | Where-Object { $_.Severity -eq 'P0_CRITICAL' }).Count
-    P1_HIGH     = @($sortedFindings | Where-Object { $_.Severity -eq 'P1_HIGH' }).Count
-    P2_MEDIUM   = @($sortedFindings | Where-Object { $_.Severity -eq 'P2_MEDIUM' }).Count
-    INFO        = @($sortedFindings | Where-Object { $_.Severity -eq 'INFO' }).Count
-    OK          = @($sortedFindings | Where-Object { $_.Severity -eq 'OK' }).Count
-}
-
-$stopwatch.Stop()
-
-$report = [PSCustomObject]@{
-    SchemaVersion = '1.0'
-    Timestamp     = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
-    DurationSec   = [math]::Round($stopwatch.Elapsed.TotalSeconds, 2)
-    Sanitized     = [bool]$Sanitize
-    SystemSummary = [PSCustomObject]@{
-        Model       = "$($d1.Manufacturer) $($d1.Model)"
-        Os          = "$($d1.OsCaption) (Build $($d1.OsBuild))"
-        Cpu         = $d1.CpuName
-        RamUsedGB   = $d1.RamUsedGB
-        RamTotalGB  = $d1.RamTotalGB
-        RamUsedPct  = $d1.RamUsedPct
-        ActivePlan  = $d1.ActivePowerScheme
-        IsAdmin     = $d7.IsAdmin
-    }
-    SummaryCounts = $summaryCounts
-    Findings      = $sortedFindings
-    Domains       = [PSCustomObject]@{
-        D1_HardwarePower      = $d1
-        D2_NetworkLatency     = $d2
-        D3_BrowserAndAiMemory = $d3
-        D4_InputMouseStutter  = $d4
-        D5_StartupAndTasks    = $d5
-        D6_StorageAndCaches   = $d6
-        D7_SafetyReadiness    = $d7
-    }
-}
-
-$jsonText = $report | ConvertTo-Json -Depth 8
-if ($Sanitize) {
-    $jsonText = Protect-SanitizedText -Text $jsonText
-}
-
-if (-not [string]::IsNullOrWhiteSpace($OutputJsonPath)) {
+$jsonText = $reportObj | ConvertTo-Json -Depth 8
+if ($OutputJsonPath) {
     $jsonDir = Split-Path -Path $OutputJsonPath -Parent
     if ($jsonDir -and -not (Test-Path -LiteralPath $jsonDir)) {
         New-Item -ItemType Directory -Path $jsonDir -Force | Out-Null
     }
-    $utf8Bom = New-Object System.Text.UTF8Encoding($true)
-    [System.IO.File]::WriteAllText($OutputJsonPath, $jsonText, $utf8Bom)
+    [System.IO.File]::WriteAllText($OutputJsonPath, $jsonText, (New-Object System.Text.UTF8Encoding($false)))
 }
 
 # Build Markdown report
-$md = New-Object System.Text.StringBuilder
-[void]$md.AppendLine("# PC Read-Only Diagnostic Report ($($report.Timestamp))")
-[void]$md.AppendLine('')
-[void]$md.AppendLine('> **Mode**: 100% Read-Only (시스템 변경 0건) · **Sanitized**: ' + [string]$report.Sanitized + ' · **Duration**: ' + $report.DurationSec + 's')
-[void]$md.AppendLine('')
-[void]$md.AppendLine('## BLUF 요약')
-[void]$md.AppendLine('')
-[void]$md.AppendLine('| 항목 | 측정값 |')
-[void]$md.AppendLine('|---|---|')
-[void]$md.AppendLine("| 시스템 | $($report.SystemSummary.Model) | $($report.SystemSummary.Os) |")
-[void]$md.AppendLine("| CPU / 부하 | $($d1.CpuName) ($($d1.CpuCores)C/$($d1.CpuLogical)T) · Load $($d1.CpuLoadPct)% · $($d1.CpuCurrentMHz)/$($d1.CpuMaxMHz) MHz |")
-[void]$md.AppendLine("| RAM 사용률 | $($d1.RamUsedGB) / $($d1.RamTotalGB) GB ($($d1.RamUsedPct)%) |")
-[void]$md.AppendLine("| 활성 전원 스킴 | $($d1.ActivePowerScheme) (``$($d1.ActivePowerGuid)``) |")
-[void]$md.AppendLine("| 진단 결과 집계 | P0: $($summaryCounts.P0_CRITICAL) · P1: $($summaryCounts.P1_HIGH) · P2: $($summaryCounts.P2_MEDIUM) · INFO: $($summaryCounts.INFO) · OK: $($summaryCounts.OK) |")
-[void]$md.AppendLine('')
-[void]$md.AppendLine('## 우선순위 발견 사항')
-[void]$md.AppendLine('')
-[void]$md.AppendLine('| 등급 | ID | 영역 | 제목 | 근거 | ActionId | 관리자 |')
-[void]$md.AppendLine('|---|---|---|---|---|---|---|')
-foreach ($f in $sortedFindings) {
+$md = New-Object 'System.Collections.Generic.List[string]'
+$md.Add("# PC 진단 리포트 (pc-tune v2 · 9영역 읽기 전용)")
+$md.Add("")
+$md.Add("- **시각**: ``$($reportObj.Meta.GeneratedAt)`` · **모드**: ``100% Read-Only (시스템 변경 0건)`` · **익명화**: ``$($reportObj.Meta.Sanitized)`` · **소요**: ``${durationSec}s``")
+$md.Add("- **활성 프로파일**: ``$($reportObj.Meta.ProfileId)`` ($($reportObj.Meta.ProfileName)) · 매칭: ``$($reportObj.Meta.MatchReason)``")
+$md.Add("- **요약**: ``P0: $p0Count · P1: $p1Count · P2: $p2Count · INFO: $infoCount · OK: $okCount``")
+$md.Add("")
+$md.Add("## 1. 주요 발견 사항")
+$md.Add("")
+$md.Add("| 심각도 | 도메인 | ID | 항목 | 근거 | ActionId | 권고 |")
+$md.Add("|---|---|---|---|---|---|---|")
+foreach ($f in @($reportObj.Findings)) {
     $evSafe = ($f.Evidence -replace '\|', '/')
-    $tiSafe = ($f.Title -replace '\|', '/')
-    [void]$md.AppendLine("| $($f.Severity) | ``$($f.Id)`` | $($f.Domain) | $tiSafe | $evSafe | ``$($f.ActionId)`` | $($f.RequiresAdmin) |")
+    $recSafe = ($f.Recommendation -replace '\|', '/')
+    $md.Add("| **$($f.Severity)** | $($f.Domain) | ``$($f.Id)`` | $($f.Title) | $evSafe | ``$($f.ActionId)`` | $recSafe |")
 }
-[void]$md.AppendLine('')
-[void]$md.AppendLine('## 안전 경계 및 보호 대상 확인')
-[void]$md.AppendLine('')
-[void]$md.AppendLine("- **DisableSR 정책**: ``$($d7.DisableSRPolicy)`` ($($d7.RestorePointsStatus)) — LTSC 환경에서는 액션별 스냅샷(``.reg``/``snapshot.json``/``rollback.ps1``)과 시스템 이미지 백업을 기본 롤백 수단으로 사용합니다.")
-[void]$md.AppendLine("- **시스템 이미지 백업 작업**: ``$($d7.SystemImageBackupTask.TaskName)`` (상태: ``$($d7.SystemImageBackupTask.State)``, 최근 실행: ``$($d7.SystemImageBackupTask.LastRunTime)``, 결과 코드: ``$($d7.SystemImageBackupTask.LastTaskResult)``)")
-foreach ($ps in $d7.ProtectedServices) {
-    [void]$md.AppendLine("- **보호 서비스**: ``$($ps.Name)`` = ``$($ps.Status)`` / ``$($ps.StartType)`` (변경 금지)")
-}
-[void]$md.AppendLine("- **ThrottleStop**: 실행 중 = ``$($d1.ThrottleStopRunning)`` (비침범 유지)")
-[void]$md.AppendLine('')
-[void]$md.AppendLine('## 영역별 실측 상세')
-[void]$md.AppendLine('')
-[void]$md.AppendLine('### D1. 하드웨어 & 전원')
-[void]$md.AppendLine("- GPU: " + (($d1.Gpus | ForEach-Object { "$($_.Name) (Driver $($_.DriverVersion), $($_.Status))" }) -join '; '))
-[void]$md.AppendLine("- 페이지파일 자동관리: ``$($d1.PagefileAutoManaged)``")
-[void]$md.AppendLine("- 등록 전원 스킴: " + (($d1.AvailableSchemes | ForEach-Object { "$($_.Name)$(if ($_.Active) {' [ACTIVE]'})" }) -join ', '))
-[void]$md.AppendLine('')
-[void]$md.AppendLine('### D2. 네트워크 & 지연')
-[void]$md.AppendLine("- 활성 어댑터: " + (($d2.ActiveAdapters | ForEach-Object { "$($_.Name) ($($_.LinkSpeed))" }) -join ', '))
-[void]$md.AppendLine("- Wi-Fi: 상태=``$($d2.Wifi.State)``, 라디오=``$($d2.Wifi.RadioStatus)``, 신호=``$($d2.Wifi.SignalPct)%``, 채널=``$($d2.Wifi.Channel)``")
-[void]$md.AppendLine("- Ping (``$($d2.PingTarget)``): 평균 ``$($d2.PingAvgMs)ms``, 지터 ``$($d2.PingJitterMs)ms``, 손실 ``$($d2.PingPacketLossPct)%`` · DNS: ``$($d2.DnsLookupMs)ms``")
-[void]$md.AppendLine("- ``NetworkThrottlingIndex``: ``$($d2.NetworkThrottlingIndex)``")
-[void]$md.AppendLine('')
-[void]$md.AppendLine('### D3. 브라우저 & AI/개발 런타임 메모리 (쿠키·프로필 무접촉)')
-[void]$md.AppendLine("- 총 프로세스: ``$($d3.TotalProcesses)``개 · AI/개발 런타임 합계: ``$($d3.AiDevRuntimeTotalMB) MB`` · 브라우저 합계: ``$($d3.BrowserTotalMB) MB``")
-[void]$md.AppendLine("- Chrome 백그라운드 정책: ``$($d3.ChromeBgModePolicy)`` · Edge 백그라운드 정책: ``$($d3.EdgeBgModePolicy)``")
-[void]$md.AppendLine('')
-[void]$md.AppendLine('| 프로세스 | 개수 | WorkingSet (MB) |')
-[void]$md.AppendLine('|---|---:|---:|')
-foreach ($p in $d3.Top12Processes) {
-    [void]$md.AppendLine("| ``$($p.Name)`` | $($p.Count) | $($p.MemMB) |")
-}
-[void]$md.AppendLine('')
-[void]$md.AppendLine('### D4. 입력 · 마우스 · DPC/Interrupt')
-[void]$md.AppendLine("- 마우스 설정: Speed=``$($d4.MouseSpeed)``, Threshold1=``$($d4.MouseThreshold1)``, Threshold2=``$($d4.MouseThreshold2)``, Sensitivity=``$($d4.MouseSensitivity)``")
-[void]$md.AppendLine("- DPC 시간: ``$($d4.DpcTimePct)%`` · Interrupt 시간: ``$($d4.InterruptTimePct)%``")
-[void]$md.AppendLine("- ``dwm``: $($d4.DwmMemMB) MB ($($d4.DwmHandles) handles) · ``explorer``: $($d4.ExplorerMemMB) MB ($($d4.ExplorerHandles) handles)")
-[void]$md.AppendLine("- USB 선택적 절전: AC=``$($d4.UsbSelectiveSuspAC)``, DC=``$($d4.UsbSelectiveSuspDC)``")
-[void]$md.AppendLine('')
-[void]$md.AppendLine('### D5. 시작 프로그램 & 비-Microsoft 예약 작업')
-[void]$md.AppendLine("- 비-Microsoft 활성 예약 작업 수: ``$($d5.NonMicrosoftEnabledTaskCnt)``")
-[void]$md.AppendLine('')
-[void]$md.AppendLine('| 범위 | 이름 | 분류 |')
-[void]$md.AppendLine('|---|---|---|')
-foreach ($se in $d5.StartupEntries) {
-    [void]$md.AppendLine("| $($se.Scope) | ``$($se.Name)`` | ``$($se.Classification)`` |")
-}
-[void]$md.AppendLine('')
-[void]$md.AppendLine('### D6. 저장소 & 임시 캐시 (삭제 없음, 용량 측정만)')
-[void]$md.AppendLine("- TRIM 상태: ``$($d6.TrimStatus)`` · PhysicalDisk 조회: ``$($d6.PhysicalDiskStatus)``")
-[void]$md.AppendLine('')
-[void]$md.AppendLine('| 드라이브 | 유형 | 형식 | 여유 (GB) | 전체 (GB) | 여유 (%) |')
-[void]$md.AppendLine('|---|---|---|---:|---:|---:|')
-foreach ($dr in $d6.Drives) {
-    [void]$md.AppendLine("| ``$($dr.Name)`` | $($dr.DriveType) | $($dr.Format) | $($dr.FreeGB) | $($dr.TotalGB) | $($dr.FreePct)% |")
-}
-[void]$md.AppendLine('')
-[void]$md.AppendLine('임시 캐시 측정(읽기 전용):')
-foreach ($cc in $d6.CacheEstimates) {
-    [void]$md.AppendLine("- ``$($cc.Path)``: **$($cc.SizeMB) MB** ($($cc.FileCount) files, ``$($cc.Status)``)")
-}
-if ($d6.AiEnvHealthScript) {
-    [void]$md.AppendLine("- AI 정션/환경 건강검진(선택): ``pwsh -File $($d6.AiEnvHealthScript)``")
-}
-[void]$md.AppendLine('')
-[void]$md.AppendLine('## 승인 후 실행 가능한 `-DryRun` / `-Apply` / `-Rollback` 명령')
-[void]$md.AppendLine('')
-[void]$md.AppendLine('> **안전 원칙**: 아래 명령은 자동 실행되지 않습니다. 먼저 `-DryRun`으로 변경 전후 값과 롤백 경로를 확인한 뒤 명시적으로 승인한 항목만 `-Apply`하세요.')
-[void]$md.AppendLine('')
-[void]$md.AppendLine('```powershell')
-[void]$md.AppendLine('# 1) DryRun (변경 없음 — 현재값 vs 제안값 확인)')
-[void]$md.AppendLine('pwsh -NoProfile -File tools/pc-tune/Invoke-PcTuneAction.ps1 -DryRun -ActionIds POWER_RESTORE_AGENT_OPTIMIZED,MOUSE_DISABLE_ACCELERATION,STARTUP_DISABLE_CHROME_AUTOLAUNCH')
-[void]$md.AppendLine('')
-[void]$md.AppendLine('# 2) 승인된 항목만 Apply (자동 스냅샷 + rollback.ps1 생성)')
-[void]$md.AppendLine('# pwsh -NoProfile -File tools/pc-tune/Invoke-PcTuneAction.ps1 -Apply -ActionIds POWER_RESTORE_AGENT_OPTIMIZED')
-[void]$md.AppendLine('# pwsh -NoProfile -File tools/pc-tune/Invoke-PcTuneAction.ps1 -Apply -ActionIds STARTUP_DISABLE_ITEM -TargetName CrossEXService')
-[void]$md.AppendLine('')
-[void]$md.AppendLine('# 3) 롤백 (생성된 백업 폴더 지정)')
-[void]$md.AppendLine('# pwsh -NoProfile -File tools/pc-tune/Invoke-PcTuneAction.ps1 -Rollback -BackupDir .work/pc-tune-backups/<timestamp>')
-[void]$md.AppendLine('```')
+$md.Add("")
+$md.Add("## 2. 도메인 요약")
+$md.Add("")
+$rD1 = $reportObj.Domains.D1_HardwarePower
+$rD2 = $reportObj.Domains.D2_NetworkLatency
+$rD3 = $reportObj.Domains.D3_BrowserAndAiMemory
+$rD4 = $reportObj.Domains.D4_InputMouseStutter
+$rD5 = $reportObj.Domains.D5_StartupAndTasks
+$rD6 = $reportObj.Domains.D6_StorageAndCaches
+$rD7 = $reportObj.Domains.D7_SafetyReadiness
+$rD8 = $reportObj.Domains.D8_GpuThermalOcSafety
+$rD9 = $reportObj.Domains.D9_OsIntegrityAndDrift
 
-$mdText = $md.ToString()
+$md.Add("### D1 · 하드웨어 / 전원 / 페이지파일")
+$md.Add("- **보드 / BIOS**: ``$($rD1.Board)`` · BIOS ``$($rD1.BiosVersion)`` (``$($rD1.BiosDate)``)")
+$md.Add("- **OS**: ``$($rD1.OsCaption)`` · ``$($rD1.OsVersion)``")
+$md.Add("- **CPU**: ``$($rD1.CpuName)`` ($($rD1.CpuCores)C/$($rD1.CpuThreads)T, Load ``$($rD1.CpuLoadPct)%``, ``$($rD1.CpuCurrentMhz)/$($rD1.CpuMaxMhz) MHz``)")
+$md.Add("- **RAM / Commit**: ``$($rD1.UsedRamGb) / $($rD1.TotalRamGb) GB ($($rD1.RamUsedPct)%)`` · Commit ``$($rD1.CommitUsedGb) / $($rD1.CommitLimitGb) GB ($($rD1.CommitUsedPct)%)``")
+$md.Add("- **전원 계획**: ``$($rD1.ActivePowerName)`` (``$($rD1.ActivePowerGuid)``) · 최소 CPU AC ``$($rD1.MinProcessorStateAC)%`` · Boost AC ``$($rD1.ProcessorBoostAC)``")
+$md.Add("- **페이지파일**: 자동관리 ``$($rD1.AutoPagefile)`` · 설정 ``$($rD1.PagefileSettings)`` · 사용 ``$($rD1.PagefileUsage)``")
+$md.Add("")
+$md.Add("### D2 · 네트워크 / 지연")
+$md.Add("- **기본 유형**: ``$($rD2.PrimaryType)`` · **NTI**: ``$($rD2.NetworkThrottlingIndex)`` · **SystemResponsiveness**: ``$($rD2.SystemResponsiveness)``")
+$md.Add("- **Ping(1.1.1.1)**: Avg ``$($rD2.Ping.AvgMs) ms`` · Jitter ``$($rD2.Ping.JitterMs) ms`` · Loss ``$($rD2.Ping.LossPct)%`` · DNS ``$($rD2.Ping.DnsMs) ms``")
+foreach ($nic in @($rD2.ActiveAdapters)) {
+    $md.Add("- **NIC**: ``$($nic.Name)`` ($($nic.SpeedMbps) Mbps) · ``TcpAckFrequency=$($nic.TcpAckFrequency)``, ``TCPNoDelay=$($nic.TCPNoDelay)``")
+}
+$md.Add("")
+$md.Add("### D3 · 브라우저 / AI 런타임 메모리 (상위 12)")
+$md.Add("- AI/개발 런타임 합계: ``$($rD3.AiDevRamMb) MB`` · 브라우저 합계: ``$($rD3.BrowserRamMb) MB`` · 백그라운드 정책: Chrome=``$($rD3.BackgroundModePolicies.Chrome)``, Edge=``$($rD3.BackgroundModePolicies.Edge)``")
+foreach ($tp in @($rD3.TopProcesses)) {
+    $md.Add("- ``$($tp.Name)``: $($tp.Count)개 / ``$($tp.RamMb) MB``")
+}
+$md.Add("")
+$md.Add("### D4 · 입력 / 마우스 / DPC")
+$md.Add("- ``MouseSpeed=$($rD4.MouseSpeed)`` · ``Threshold1=$($rD4.MouseThreshold1)`` · ``Threshold2=$($rD4.MouseThreshold2)`` · DPC ``$($rD4.DpcTimePct)%`` · Interrupt ``$($rD4.InterruptPct)%``")
+$md.Add("")
+$md.Add("### D5 · 시작프로그램 / 작업 스케줄러 (비-Microsoft 재귀 조회)")
+$md.Add("- 시작프로그램: ``$(@($rD5.StartupEntries).Count)``건 · 비-Microsoft 예약 작업: ``$($rD5.NonMsTaskCount)``건")
+foreach ($se in @($rD5.StartupEntries)) {
+    $md.Add("- [``$($se.Scope)``] ``$($se.Name)`` (분류: ``$($se.Category)``, 보호: ``$($se.Protected)``)")
+}
+$md.Add("")
+$md.Add("### D6 · 디스크 / TRIM / SMART / 교차 BIOS 안전")
+$md.Add("- **TRIM**: ``$($rD6.TrimStatus)`` · **PhysicalDisk 조회**: ``$($rD6.PhysicalDiskQuery)`` · **TEMP(최상위)**: ``$($rD6.TempTopLevelMb) MB``")
+foreach ($drv in @($rD6.Drives)) {
+    $md.Add("- ``$($drv.Name)`` ($($drv.Type)): Ready=``$($drv.Ready)``, ``$($drv.FreeGB) / $($drv.TotalGB) GB`` 여유 (``$($drv.UsedPct)%`` 사용)")
+}
+foreach ($pd in @($rD6.PhysicalDisks)) {
+    $md.Add("- Disk ``$($pd.DeviceId)``: ``$($pd.FriendlyName)`` ($($pd.MediaType), ``$($pd.SizeGB) GB``, ``$($pd.HealthStatus)``, Temp=``$($pd.TempC)C``, Wear=``$($pd.WearPct)%``)")
+}
+$md.Add("")
+$md.Add("### D7 · 안전 / 복원 준비도")
+$md.Add("- **DisableSR**: ``$($rD7.DisableSRPolicy)`` · **복원 지점 상태**: ``$($rD7.RestorePointsStatus)`` (개수: ``$($rD7.RestorePointCount)``) · **Admin**: ``$($rD7.IsAdmin)``")
+$md.Add("- **정책 안내**: $($rD7.OsPolicyNote)")
+foreach ($svc in @($rD7.ProtectedServices)) {
+    $md.Add("- 보호 서비스 ``$($svc.Name)``: Status=``$($svc.Status)``, StartType=``$($svc.StartType)``")
+}
+$md.Add("")
+$md.Add("### D8 · GPU / 열 / HAGS / BIOS 드리프트")
+$md.Add("- **NVIDIA Telemetry**: ``$($rD8.NvidiaTelemetry)`` · **HAGS(HwSchMode)**: ``$($rD8.HagsHwSchMode)`` · **BIOS 드리프트**: ``$($rD8.BiosVersionDrift)`` (기대: ``$($rD8.ExpectedBios)``)")
+$md.Add("")
+$md.Add("### D9 · OS 무결성")
+$md.Add("- **DISM CheckHealth**: ``$($rD9.DismCheckHealth)`` · **SFC VerifyOnly**: ``$($rD9.SfcVerifyOnly)``")
+
+$mdText = $md -join "`n"
 if ($Sanitize) {
     $mdText = Protect-SanitizedText -Text $mdText
 }
-
-if (-not [string]::IsNullOrWhiteSpace($OutputMarkdownPath)) {
+if ($OutputMarkdownPath) {
     $mdDir = Split-Path -Path $OutputMarkdownPath -Parent
     if ($mdDir -and -not (Test-Path -LiteralPath $mdDir)) {
         New-Item -ItemType Directory -Path $mdDir -Force | Out-Null
     }
-    $utf8Bom = New-Object System.Text.UTF8Encoding($true)
-    [System.IO.File]::WriteAllText($OutputMarkdownPath, $mdText, $utf8Bom)
+    [System.IO.File]::WriteAllText($OutputMarkdownPath, $mdText, (New-Object System.Text.UTF8Encoding($true)))
 }
 
 if (-not $Quiet) {
-    Write-Host ("[PC-TUNE] Done in {0}s | P0={1} P1={2} P2={3} INFO={4} OK={5}" -f `
-            $report.DurationSec, $summaryCounts.P0_CRITICAL, $summaryCounts.P1_HIGH, `
-            $summaryCounts.P2_MEDIUM, $summaryCounts.INFO, $summaryCounts.OK) -ForegroundColor Green
-    if ($OutputMarkdownPath) { Write-Host "  Markdown: $OutputMarkdownPath" }
-    if ($OutputJsonPath) { Write-Host "  JSON    : $OutputJsonPath" }
+    Write-Output "PROFILE=$($reportObj.Meta.ProfileId) ($($reportObj.Meta.MatchReason)) | DURATION=${durationSec}s | P0=$p0Count P1=$p1Count P2=$p2Count INFO=$infoCount OK=$okCount"
+    if ($OutputMarkdownPath) { Write-Output "MD=$OutputMarkdownPath" }
+    if ($OutputJsonPath) { Write-Output "JSON=$OutputJsonPath" }
 }
 
-return $report
+return [pscustomobject]$reportObj
